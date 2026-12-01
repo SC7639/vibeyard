@@ -10,7 +10,7 @@ import { startConfigWatcher as startConfigWatch, stopConfigWatcher as stopConfig
 import { installHooksOnly, installStatusLine, getClaudeConfig } from '../claude-cli';
 import { guardedInstall, validateSettings, reinstallSettings } from '../settings-guard';
 import { resolveBinary, validateBinaryExists } from './resolve-binary';
-import { MAX_INDEX_CHARS_PER_SESSION, TRANSCRIPT_TEXT_SEPARATOR, UUID_RE } from './transcript-utils';
+import { MAX_INDEX_CHARS_PER_SESSION, TRANSCRIPT_TEXT_SEPARATOR, UUID_RE, claudeProjectSlug } from './transcript-utils';
 import { writeAgentFile, deleteAgentFile } from './agent-files';
 import { loadState } from '../store';
 
@@ -83,7 +83,7 @@ export class ClaudeProvider implements CliProvider {
     return env;
   }
 
-  buildArgs(opts: { cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string }): string[] {
+  buildArgs(opts: { cliSessionId: string | null; isResume: boolean; extraArgs: string; initialPrompt?: string; systemPrompt?: string; cliName?: string }): string[] {
     const args: string[] = [];
     if (opts.cliSessionId) {
       if (opts.isResume) {
@@ -91,6 +91,12 @@ export class ClaudeProvider implements CliProvider {
       } else {
         args.push('--session-id', opts.cliSessionId);
       }
+    }
+    if (opts.cliName) {
+      // One argv element (never via extraArgs, which is whitespace-split), so
+      // names with spaces/quotes/$ reach Claude intact. Sets the name that
+      // ListAgents/SendMessage address this session by.
+      args.push('--name', opts.cliName);
     }
     if (opts.systemPrompt) {
       args.push('--append-system-prompt', opts.systemPrompt);
@@ -145,8 +151,7 @@ export class ClaudeProvider implements CliProvider {
   }
 
   getTranscriptPath(cliSessionId: string, projectPath: string, configDir?: string): string | null {
-    // Claude encodes the project path by replacing any non-alphanumeric char with '-'
-    const slug = projectPath.replace(/[^a-zA-Z0-9]/g, '-');
+    const slug = claudeProjectSlug(projectPath);
     const root = configDir ?? path.join(os.homedir(), '.claude');
     const filePath = path.join(root, 'projects', slug, `${cliSessionId}.jsonl`);
     return fs.existsSync(filePath) ? filePath : null;

@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const { mockMatchesAnyShortcut, mockPlatform, mockPreferences, webglState } = vi.hoisted(() => ({
   mockMatchesAnyShortcut: vi.fn(() => false),
   mockPlatform: { isMac: false, isWin: false, isLinux: true },
-  mockPreferences: { copyOnSelect: false } as { copyOnSelect: boolean },
+  mockPreferences: { copyOnSelect: false, bidiTextEnabled: false } as { copyOnSelect: boolean; bidiTextEnabled: boolean; terminalBackgroundMode?: 'none' | 'preset' | 'custom' },
   webglState: {
     shouldThrow: false,
     lastInstance: null as null | { dispose: ReturnType<typeof vi.fn>; fireContextLoss: () => void },
@@ -38,7 +38,7 @@ vi.mock('@xterm/addon-webgl', () => ({
   },
 }));
 
-import { attachClipboardCopyHandler, attachCopyOnSelect, collapseArmedTextareaOnContextMenu, loadWebglWithFallback } from './terminal-utils.js';
+import { _resetForTesting as resetRendererRegistry, attachClipboardCopyHandler, attachCopyOnSelect, collapseArmedTextareaOnContextMenu, initTerminalRenderer, releaseTerminalRenderer, syncTerminalRenderers, terminalUsesWebgl } from './terminal-utils.js';
 
 const mockClipboardWrite = vi.fn().mockResolvedValue(undefined);
 const mockClipboardRead = vi.fn();
@@ -49,6 +49,7 @@ class FakeTerminal {
   private selectionListener: (() => void) | null = null;
   private _selection = '';
   modes = { bracketedPasteMode: false };
+  input = vi.fn();
 
   attachCustomKeyEventHandler(handler: (e: KeyboardEvent) => boolean): void {
     this.keyHandler = handler;
@@ -206,6 +207,59 @@ describe('attachClipboardCopyHandler (macOS)', () => {
 
     expect(result).toBe(true);
     expect(writeToPty).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['ArrowLeft', '\x01'],
+    ['ArrowRight', '\x05'],
+  ])('sends line motion for Cmd+%s on keydown', (key, seq) => {
+    const terminal = new FakeTerminal();
+    attachClipboardCopyHandler(terminal as any);
+
+    const preventDefault = vi.fn();
+    const result = terminal.simulateKey({ metaKey: true, key, type: 'keydown', preventDefault });
+
+    expect(result).toBe(false);
+    expect(preventDefault).toHaveBeenCalled();
+    expect(terminal.input).toHaveBeenCalledWith(seq);
+  });
+
+  it('suppresses Cmd+Arrow keyup without sending input', () => {
+    const terminal = new FakeTerminal();
+    attachClipboardCopyHandler(terminal as any);
+
+    const result = terminal.simulateKey({ metaKey: true, key: 'ArrowLeft', type: 'keyup', preventDefault: vi.fn() });
+
+    expect(result).toBe(false);
+    expect(terminal.input).not.toHaveBeenCalled();
+  });
+
+  it('leaves Shift+Cmd+Arrow to xterm', () => {
+    const terminal = new FakeTerminal();
+    attachClipboardCopyHandler(terminal as any);
+
+    const result = terminal.simulateKey({ metaKey: true, shiftKey: true, key: 'ArrowLeft', type: 'keydown' });
+
+    expect(result).toBe(true);
+    expect(terminal.input).not.toHaveBeenCalled();
+  });
+});
+
+describe('attachClipboardCopyHandler (Linux)', () => {
+  beforeEach(() => {
+    stubPlatform('Linux x86_64');
+    mockPlatform.isMac = false;
+    mockPlatform.isWin = false;
+  });
+
+  it('does not remap Meta+Arrow off macOS', () => {
+    const terminal = new FakeTerminal();
+    attachClipboardCopyHandler(terminal as any);
+
+    const result = terminal.simulateKey({ metaKey: true, key: 'ArrowLeft', type: 'keydown' });
+
+    expect(result).toBe(true);
+    expect(terminal.input).not.toHaveBeenCalled();
   });
 });
 
@@ -395,35 +449,163 @@ describe('attachCopyOnSelect', () => {
   });
 });
 
-describe('loadWebglWithFallback', () => {
+describe('initTerminalRenderer', () => {
+  const makeTerminal = () => ({ loadAddon: vi.fn() });
+
   beforeEach(() => {
     webglState.shouldThrow = false;
     webglState.lastInstance = null;
+    mockPreferences.bidiTextEnabled = false;
+    mockPreferences.terminalBackgroundMode = 'none';
+    resetRendererRegistry();
   });
 
   it('loads the addon and subscribes to onContextLoss', () => {
-    const terminal = { loadAddon: vi.fn() };
-    loadWebglWithFallback(terminal as any);
+    const terminal = makeTerminal();
+    initTerminalRenderer(terminal as any);
 
     expect(terminal.loadAddon).toHaveBeenCalledTimes(1);
     expect(webglState.lastInstance).not.toBeNull();
   });
 
-  it('disposes the addon when the WebGL context is lost', () => {
-    const terminal = { loadAddon: vi.fn() };
-    loadWebglWithFallback(terminal as any);
+  it('context loss disposes the addon and never re-creates it', () => {
+    const terminal = makeTerminal();
+    initTerminalRenderer(terminal as any);
 
     webglState.lastInstance!.fireContextLoss();
-
     expect(webglState.lastInstance!.dispose).toHaveBeenCalledTimes(1);
+
+    // Re-creating a context on a terminal whose GPU context just died is how
+    // you lose the next one too, so the fallback is one-way.
+    syncTerminalRenderers();
+    expect(terminal.loadAddon).toHaveBeenCalledTimes(1);
   });
 
-  it('falls back silently when WebGL is unavailable', () => {
+  it('falls back silently when WebGL is unavailable, and does not retry', () => {
     webglState.shouldThrow = true;
-    const terminal = { loadAddon: vi.fn() };
+    const terminal = makeTerminal();
 
-    expect(() => loadWebglWithFallback(terminal as any)).not.toThrow();
+    expect(() => initTerminalRenderer(terminal as any)).not.toThrow();
     expect(terminal.loadAddon).not.toHaveBeenCalled();
+
+    webglState.shouldThrow = false;
+    syncTerminalRenderers();
+    expect(terminal.loadAddon).not.toHaveBeenCalled();
+  });
+
+  it('skips WebGL entirely when bidi text is enabled', () => {
+    mockPreferences.bidiTextEnabled = true;
+    const terminal = makeTerminal();
+
+    initTerminalRenderer(terminal as any);
+
+    expect(terminal.loadAddon).not.toHaveBeenCalled();
+    expect(webglState.lastInstance).toBeNull();
+  });
+
+  it('disposes WebGL when bidi text is turned on, and reloads when turned off', () => {
+    const terminal = makeTerminal();
+    initTerminalRenderer(terminal as any);
+    const first = webglState.lastInstance!;
+
+    mockPreferences.bidiTextEnabled = true;
+    syncTerminalRenderers();
+    expect(first.dispose).toHaveBeenCalledTimes(1);
+
+    mockPreferences.bidiTextEnabled = false;
+    syncTerminalRenderers();
+    expect(terminal.loadAddon).toHaveBeenCalledTimes(2);
+    expect(webglState.lastInstance).not.toBe(first);
+  });
+
+  it('skips WebGL entirely while a terminal backdrop is active', () => {
+    mockPreferences.terminalBackgroundMode = 'preset';
+    const terminal = makeTerminal();
+
+    initTerminalRenderer(terminal as any);
+
+    expect(terminal.loadAddon).not.toHaveBeenCalled();
+    expect(terminalUsesWebgl(terminal as any)).toBe(false);
+  });
+
+  it('disposes WebGL when a backdrop is turned on, and reloads when turned off', () => {
+    const terminal = makeTerminal();
+    initTerminalRenderer(terminal as any);
+    const first = webglState.lastInstance!;
+    expect(terminalUsesWebgl(terminal as any)).toBe(true);
+
+    mockPreferences.terminalBackgroundMode = 'preset';
+    syncTerminalRenderers();
+    expect(first.dispose).toHaveBeenCalledTimes(1);
+    expect(terminalUsesWebgl(terminal as any)).toBe(false);
+
+    mockPreferences.terminalBackgroundMode = 'none';
+    syncTerminalRenderers();
+    expect(terminal.loadAddon).toHaveBeenCalledTimes(2);
+    expect(terminalUsesWebgl(terminal as any)).toBe(true);
+  });
+
+  it('takes the backdrop from the prefs it is handed (the unsaved live preview)', () => {
+    const terminal = makeTerminal();
+    initTerminalRenderer(terminal as any);
+
+    syncTerminalRenderers({ ...mockPreferences, terminalBackgroundMode: 'preset' } as any);
+
+    expect(webglState.lastInstance!.dispose).toHaveBeenCalledTimes(1);
+    expect(terminalUsesWebgl(terminal as any)).toBe(false);
+  });
+
+  it('stays on the DOM renderer when bidi is turned off while a backdrop is active', () => {
+    mockPreferences.bidiTextEnabled = true;
+    mockPreferences.terminalBackgroundMode = 'preset';
+    const terminal = makeTerminal();
+    initTerminalRenderer(terminal as any);
+
+    mockPreferences.bidiTextEnabled = false;
+    syncTerminalRenderers();
+
+    expect(terminal.loadAddon).not.toHaveBeenCalled();
+  });
+
+  it('stays on the DOM renderer when the backdrop is removed while bidi is on', () => {
+    mockPreferences.bidiTextEnabled = true;
+    mockPreferences.terminalBackgroundMode = 'preset';
+    const terminal = makeTerminal();
+    initTerminalRenderer(terminal as any);
+
+    mockPreferences.terminalBackgroundMode = 'none';
+    syncTerminalRenderers();
+    // A preview object that says "bidi off" must not win either: bidi is read
+    // from the saved preferences only.
+    syncTerminalRenderers({ ...mockPreferences, bidiTextEnabled: false } as any);
+
+    expect(terminal.loadAddon).not.toHaveBeenCalled();
+  });
+
+  it('re-syncing an unchanged preference is a no-op', () => {
+    const terminal = makeTerminal();
+    initTerminalRenderer(terminal as any);
+
+    syncTerminalRenderers();
+    syncTerminalRenderers();
+
+    expect(terminal.loadAddon).toHaveBeenCalledTimes(1);
+    expect(webglState.lastInstance!.dispose).not.toHaveBeenCalled();
+  });
+
+  it('stops tracking a terminal once its pane releases it', () => {
+    const terminal = makeTerminal();
+    initTerminalRenderer(terminal as any);
+    const addon = webglState.lastInstance!;
+
+    releaseTerminalRenderer(terminal as any);
+    expect(addon.dispose).toHaveBeenCalledTimes(1);
+
+    // Released terminals are gone from the registry, so a later sweep skips them.
+    mockPreferences.bidiTextEnabled = true;
+    syncTerminalRenderers();
+    expect(addon.dispose).toHaveBeenCalledTimes(1);
+    expect(terminal.loadAddon).toHaveBeenCalledTimes(1);
   });
 });
 

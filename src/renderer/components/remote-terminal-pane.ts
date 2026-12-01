@@ -6,16 +6,12 @@ import { getTerminalThemeForSurface } from '../terminal-theme.js';
 import { FitAddon } from '@xterm/addon-fit';
 import type { ShareMode } from '../../shared/sharing-types.js';
 import { appState } from '../state.js';
-import { attachCopyOnSelect, loadWebglWithFallback } from './terminal-utils.js';
-import type { WebglAddon } from '@xterm/addon-webgl';
-import type { Preferences } from '../../shared/types.js';
-import { backdropIsActive } from '../terminal-background-helpers.js';
+import { attachCopyOnSelect, initTerminalRenderer, releaseTerminalRenderer } from './terminal-utils.js';
 import { getEffectiveTerminalFontSize, applyXtermFontSize } from '../terminal-font-size.js';
 
 interface RemoteTerminalInstance {
   terminal: Terminal;
   /** Tracked so the backdrop can dispose it (WebGL can't render a transparent surface). */
-  webglAddon?: WebglAddon | null;
   fitAddon: FitAddon;
   element: HTMLDivElement;
   sessionId: string;
@@ -111,8 +107,9 @@ export function attachRemoteToContainer(sessionId: string, container: HTMLElemen
     instance.terminal.open(xtermWrap as HTMLElement);
     attachCopyOnSelect(instance.terminal);
 
-    // WebGL paints opaque cell backgrounds, which would hide the backdrop.
-    instance.webglAddon = backdropIsActive(appState.preferences) ? null : loadWebglWithFallback(instance.terminal);
+    // Picks DOM vs WebGL: WebGL paints opaque cell backgrounds (hides the backdrop)
+    // and cannot reorder bidi text, so either preference forces the DOM renderer.
+    initTerminalRenderer(instance.terminal);
   } else if (instance.element.parentElement !== container) {
     container.appendChild(instance.element);
   }
@@ -194,22 +191,6 @@ export function applyRemoteTerminalsSurface(background: string): void {
   }
 }
 
-/** Enable WebGL when no backdrop is active; dispose it when one is (WebGL renders opaque). */
-export function syncRemoteTerminalsWebglFromPreferences(prefs: Preferences): void {
-  const useWebgl = !backdropIsActive(prefs);
-  for (const [, instance] of instances) {
-    if (!instance.terminal.element) continue;
-    if (useWebgl) {
-      if (!instance.webglAddon) {
-        instance.webglAddon = loadWebglWithFallback(instance.terminal);
-      }
-    } else if (instance.webglAddon) {
-      instance.webglAddon.dispose();
-      instance.webglAddon = null;
-    }
-  }
-}
-
 export function applyThemeToAllRemoteTerminals(theme: 'dark' | 'light'): void {
   const termTheme = getTerminalThemeForSurface(theme, appState.preferences);
   for (const instance of instances.values()) {
@@ -221,6 +202,7 @@ export function destroyRemoteTerminal(sessionId: string): void {
   const instance = instances.get(sessionId);
   if (!instance) return;
 
+  releaseTerminalRenderer(instance.terminal);
   instance.terminal.dispose();
   instance.element.remove();
   instances.delete(sessionId);

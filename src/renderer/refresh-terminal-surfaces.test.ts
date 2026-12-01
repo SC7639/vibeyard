@@ -6,9 +6,7 @@ const {
   getAllInstances,
   applyShellTerminalsSurface,
   applyRemoteTerminalsSurface,
-  syncSessionTerminalsWebglFromPreferences,
-  syncShellTerminalsWebglFromPreferences,
-  syncRemoteTerminalsWebglFromPreferences,
+  syncTerminalRenderers,
 } = vi.hoisted(() => {
   const sessionTerminal: { options: { theme: Record<string, string> } } = {
     options: { theme: { foreground: '#e0e0e0' } },
@@ -18,24 +16,16 @@ const {
     getAllInstances: vi.fn(() => new Map([['s1', { terminal: sessionTerminal }]])),
     applyShellTerminalsSurface: vi.fn(),
     applyRemoteTerminalsSurface: vi.fn(),
-    syncSessionTerminalsWebglFromPreferences: vi.fn(),
-    syncShellTerminalsWebglFromPreferences: vi.fn(),
-    syncRemoteTerminalsWebglFromPreferences: vi.fn(),
+    syncTerminalRenderers: vi.fn(),
   };
 });
 
-vi.mock('./components/terminal-pane.js', () => ({
-  getAllInstances,
-  syncSessionTerminalsWebglFromPreferences,
-}));
-vi.mock('./components/project-terminal.js', () => ({
-  applyShellTerminalsSurface,
-  syncShellTerminalsWebglFromPreferences,
-}));
-vi.mock('./components/remote-terminal-pane.js', () => ({
-  applyRemoteTerminalsSurface,
-  syncRemoteTerminalsWebglFromPreferences,
-}));
+vi.mock('./components/terminal-pane.js', () => ({ getAllInstances }));
+vi.mock('./components/project-terminal.js', () => ({ applyShellTerminalsSurface }));
+vi.mock('./components/remote-terminal-pane.js', () => ({ applyRemoteTerminalsSurface }));
+// One shared registry now picks DOM vs WebGL for session panes, shells and
+// remote panes alike (it replaced the three per-pane sync*WebglFromPreferences).
+vi.mock('./components/terminal-utils.js', () => ({ syncTerminalRenderers }));
 
 import { refreshTerminalSurfacesFromPreferences } from './refresh-terminal-surfaces.js';
 
@@ -64,9 +54,7 @@ describe('refreshTerminalSurfacesFromPreferences', () => {
     expect(applyShellTerminalsSurface).toHaveBeenCalledWith('#000000');
     expect(applyRemoteTerminalsSurface).toHaveBeenCalledWith('#000000');
     expect(getAllInstances).toHaveBeenCalled();
-    expect(syncSessionTerminalsWebglFromPreferences).toHaveBeenCalledWith(p);
-    expect(syncShellTerminalsWebglFromPreferences).toHaveBeenCalledWith(p);
-    expect(syncRemoteTerminalsWebglFromPreferences).toHaveBeenCalledWith(p);
+    expect(syncTerminalRenderers).toHaveBeenCalledWith(p);
   });
 
   it('sets translucent cell background when preset backdrop is active', () => {
@@ -74,6 +62,6 @@ describe('refreshTerminalSurfacesFromPreferences', () => {
     refreshTerminalSurfacesFromPreferences(p);
     expect(sessionTerminal.options.theme.background).toBe('rgba(0,0,0,0.5)');
     expect(applyShellTerminalsSurface).toHaveBeenCalledWith('rgba(0,0,0,0.5)');
-    expect(syncSessionTerminalsWebglFromPreferences).toHaveBeenCalledWith(p);
+    expect(syncTerminalRenderers).toHaveBeenCalledWith(p);
   });
 });

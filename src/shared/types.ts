@@ -145,12 +145,16 @@ export interface SessionRecord {
   browserIsolated?: boolean;
   /** Persisted: identifies which TeamMember spawned this session, if any. */
   teamMemberId?: string;
+  /** Persisted: id of the tab that created this session via external control (vibeyard-ctl). Grants that tab rename/close rights. */
+  createdBy?: string;
   /** Persisted, sticky: which Profile backs this session's CLI config dir. Resume must reuse it. */
   profileId?: string;
   /** Transient: initial prompt to inject on first spawn. Not persisted. */
   pendingInitialPrompt?: string;
   /** Transient: system prompt to attach on first spawn. Not persisted (resume must not re-inject). */
   pendingSystemPrompt?: string;
+  /** Transient: name passed as `claude --name` on first spawn (external new-session). Not persisted (resume keeps Claude's stored name). */
+  pendingCliName?: string;
 }
 
 // --- Team ---
@@ -237,6 +241,13 @@ export interface DeepSearchResult {
   derivedName?: string;
   /** Profile whose config dir holds this transcript, so resume reopens under the right CLAUDE_CONFIG_DIR. */
   profileId?: string;
+}
+
+/** Limits a deep search to one project's transcripts. */
+export interface DeepSearchScope {
+  projectPath: string;
+  /** CLI session ids Vibeyard already ties to the project; in scope even if their transcript cwd differs. */
+  cliSessionIds?: string[];
 }
 
 export interface ProjectInsightsData {
@@ -380,6 +391,8 @@ export interface Preferences {
   insightsEnabled: boolean;
   autoTitleEnabled: boolean;
   confirmCloseWorkingSession: boolean;
+  /** Allow tabs to control tabs via vibeyard-ctl. Off by default. */
+  externalControlEnabled: boolean;
   zoomFactor?: number;
   defaultProvider?: ProviderId;
   /** UI language tag. See `Locale` for the supported set. */
@@ -391,7 +404,15 @@ export interface Preferences {
   // the consent decision. Used to detect new conflicts (different command)
   // vs the previously-acknowledged one.
   statusLineConsentCommand?: string | null;
+  // Same decision for profile config dirs, keyed by resolved dir path. The
+  // default ~/.claude keeps the two fields above so existing state needs no
+  // migration.
+  statusLineConsentByDir?: Record<string, StatusLineConsentRecord>;
   copyOnSelect?: boolean;
+  /** Render terminals so RTL runs (Hebrew/Arabic) read in the right direction; see terminal-utils.ts. */
+  bidiTextEnabled?: boolean;
+  /** Show the plan usage limits (5-hour / 7-day, or gateway spend) in the session status bar. */
+  showUsageLimits?: boolean;
   keybindings?: Record<string, string>;
   theme?: 'dark' | 'light';
   readinessExcludedProviders?: ProviderId[];
@@ -512,8 +533,15 @@ export interface SettingsWarningData {
   hooks: SettingsValidationResult['hooks'];
 }
 
+export interface StatusLineConsentRecord {
+  consent: 'granted' | 'declined';
+  command: string;
+}
+
 export interface StatusLineConflictData {
   foreignCommand: string;
+  /** Set when the conflict is in a profile's config dir rather than ~/.claude. */
+  configDir?: string;
 }
 
 export interface PersistedState {
@@ -585,9 +613,33 @@ export interface ReadinessSnapshot {
 
 // --- Cost / Context ---
 
+/** One usage window from Claude's statusLine `rate_limits`. `resets_at` is Unix epoch seconds. */
+export interface RateLimitWindow {
+  used_percentage?: number;
+  resets_at?: number;
+}
+
+/**
+ * Claude's statusLine `rate_limits` object: present only for Pro/Max/Ultra
+ * subscribers (or behind a Claude apps gateway with a spend limit), only after
+ * the session's first API response, and each window may be independently absent.
+ */
+export interface RateLimitsData {
+  five_hour?: RateLimitWindow;
+  seven_day?: RateLimitWindow;
+  spend_limit?: RateLimitWindow & { used_usd?: number; limit_usd?: number; period?: string };
+}
+
+/** Work that outlives a Claude turn (a backgrounded shell, a monitor...), as reported by the Stop hook. */
+export interface BackgroundTask {
+  type: string;
+  description: string;
+}
+
 export interface CostData {
   cost: { total_cost_usd: number; total_duration_ms: number; total_api_duration_ms: number };
   model?: string;
+  rate_limits?: RateLimitsData;
   context_window: {
     total_input_tokens: number;
     total_output_tokens: number;

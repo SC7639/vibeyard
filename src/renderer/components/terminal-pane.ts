@@ -7,22 +7,20 @@ import { initSession, removeSession } from '../session-activity.js';
 import { markFreshSession } from '../session-insights.js';
 import { removeSession as removeCostSession, formatTokens, getCost, type CostInfo } from '../session-cost.js';
 import { removeSession as removeContextSession, getContext, getContextSeverity, type ContextWindowInfo } from '../session-context.js';
+import { getRateLimits, formatResetIn, type LimitKey, type LimitWindow } from '../account-rate-limits.js';
 import type { ProviderId } from '../types.js';
 import { getProviderCapabilities } from '../provider-availability.js';
 import { appState } from '../state.js';
 import { FilePathLinkProvider, GithubLinkProvider } from './terminal-link-provider.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, collapseArmedTextareaOnContextMenu, loadWebglWithFallback, wrapBracketedPaste } from './terminal-utils.js';
-import type { WebglAddon } from '@xterm/addon-webgl';
-import type { Preferences } from '../../shared/types.js';
-import { backdropIsActive } from '../terminal-background-helpers.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, collapseArmedTextareaOnContextMenu, initTerminalRenderer, releaseTerminalRenderer, wrapBracketedPaste } from './terminal-utils.js';
 import { getEffectiveTerminalFontSize, applyXtermFontSize } from '../terminal-font-size.js';
 import { FILE_PATH_DRAG_TYPE, NATIVE_FILES_DRAG_TYPE } from '../drag-types.js';
 import { showTerminalContextMenu } from './terminal-context-menu.js';
+import { attachHoverCard } from './hover-card.js';
 
 interface TerminalInstance {
   terminal: Terminal;
   /** Tracked so the backdrop can dispose it (WebGL can't render a transparent surface). */
-  webglAddon?: WebglAddon | null;
   fitAddon: FitAddon;
   searchAddon: SearchAddon;
   element: HTMLDivElement;
@@ -40,6 +38,8 @@ interface TerminalInstance {
   exited: boolean;
   pendingPrompt: string | null;
   pendingSystemPrompt: string | null;
+  /** Transient: `claude --name` for the first spawn only (external new-session). */
+  pendingCliName: string | null;
   pendingPromptTimer: ReturnType<typeof setTimeout> | null;
   /** `cols`x`rows` last sent to the PTY, so a no-op fit doesn't make the CLI redraw. */
   lastSize: string | null;
@@ -51,6 +51,13 @@ interface TerminalInstance {
    * flickering down to a tiny number on every turn boundary.
    */
   peakOutputTokens: number;
+  /**
+   * The usage-limits segment, cached across cost ticks: the cost cluster is
+   * rebuilt on nearly every statusLine payload, while the limits only change
+   * when the account's data or the preference does (see refreshCostDisplays).
+   */
+  limitsSeg: HTMLElement | null;
+  limitsStale: boolean;
 }
 
 const instances = new Map<string, TerminalInstance>();
@@ -151,9 +158,12 @@ export function createTerminalPane(
     exited: false,
     pendingPrompt: null,
     pendingSystemPrompt: null,
+    pendingCliName: null,
     pendingPromptTimer: null,
     lastSize: null,
     peakOutputTokens: 0,
+    limitsSeg: null,
+    limitsStale: true,
   };
 
   instances.set(sessionId, instance);
@@ -241,22 +251,6 @@ export function getAllInstances(): Map<string, TerminalInstance> {
   return instances;
 }
 
-/** Enable WebGL when no backdrop is active; dispose it when one is (WebGL renders opaque). */
-export function syncSessionTerminalsWebglFromPreferences(prefs: Preferences): void {
-  const useWebgl = !backdropIsActive(prefs);
-  for (const [, instance] of instances) {
-    if (!instance.terminal.element) continue;
-    if (useWebgl) {
-      if (!instance.webglAddon) {
-        instance.webglAddon = loadWebglWithFallback(instance.terminal);
-      }
-    } else if (instance.webglAddon) {
-      instance.webglAddon.dispose();
-      instance.webglAddon = null;
-    }
-  }
-}
-
 export function applyThemeToAllTerminals(theme: 'dark' | 'light'): void {
   const termTheme = getTerminalThemeForSurface(theme, appState.preferences);
   for (const instance of instances.values()) {
@@ -275,6 +269,13 @@ export function setPendingSystemPrompt(sessionId: string, prompt: string): void 
   const instance = instances.get(sessionId);
   if (instance) {
     instance.pendingSystemPrompt = prompt;
+  }
+}
+
+export function setPendingCliName(sessionId: string, name: string): void {
+  const instance = instances.get(sessionId);
+  if (instance) {
+    instance.pendingCliName = name;
   }
 }
 
@@ -336,7 +337,9 @@ export async function spawnTerminal(sessionId: string): Promise<void> {
     systemPrompt = instance.pendingSystemPrompt;
     instance.pendingSystemPrompt = null;
   }
-  await window.vibeyard.pty.create(sessionId, instance.projectPath, instance.cliSessionId, instance.isResume, instance.args, instance.providerId, initialPrompt, systemPrompt, instance.envVars, instance.configDir);
+  const cliName = instance.pendingCliName ?? undefined;
+  instance.pendingCliName = null;
+  await window.vibeyard.pty.create(sessionId, instance.projectPath, instance.cliSessionId, instance.isResume, instance.args, instance.providerId, initialPrompt, systemPrompt, instance.envVars, instance.configDir, cliName);
   instance.isResume = true; // subsequent spawns (e.g. Restart Session) should resume
 
   // Callers fire this un-awaited and fit the pane immediately after, so that fit
@@ -371,8 +374,9 @@ export function attachToContainer(sessionId: string, container: HTMLElement): vo
 
     attachCopyOnSelect(instance.terminal);
     collapseArmedTextareaOnContextMenu(instance.terminal);
-    // WebGL paints opaque cell backgrounds, which would hide the backdrop.
-    instance.webglAddon = backdropIsActive(appState.preferences) ? null : loadWebglWithFallback(instance.terminal);
+    // Picks DOM vs WebGL: WebGL paints opaque cell backgrounds (hides the backdrop)
+    // and cannot reorder bidi text, so either preference forces the DOM renderer.
+    initTerminalRenderer(instance.terminal);
   } else if (instance.element.parentElement !== container) {
     container.appendChild(instance.element);
   }
@@ -477,6 +481,7 @@ export function destroyTerminal(sessionId: string): void {
 
   clearPendingPromptTimer(instance);
   window.vibeyard.pty.kill(sessionId);
+  releaseTerminalRenderer(instance.terminal);
   instance.terminal.dispose();
   instance.element.remove();
   instances.delete(sessionId);
@@ -504,12 +509,113 @@ function resolveProfileName(providerId: ProviderId, configDir?: string): string 
   return profile?.name ?? 'Default';
 }
 
-/** Re-render every open pane's cost line from its last known cost (e.g. after a profile is added/removed). */
-export function refreshProfileLabels(): void {
+/**
+ * Account a pane's plan usage limits belong to: provider plus the profile's
+ * config dir, the exact dir threaded into the PTY spawn ('' = the provider's
+ * default dir). The provider keeps a non-Claude pane on a default dir from
+ * showing the default Claude login's numbers.
+ */
+function accountKeyOf(instance: TerminalInstance): string {
+  return `${instance.providerId}:${instance.configDir ?? ''}`;
+}
+
+/** The usage-limits account of a session this module owns, else null. */
+export function rateLimitAccountKey(sessionId: string): string | null {
+  const instance = instances.get(sessionId);
+  return instance ? accountKeyOf(instance) : null;
+}
+
+/**
+ * Re-render open panes' cost clusters from their last known cost, including a
+ * fresh usage-limits segment. All panes after a profile or preference change;
+ * only `accountKey`'s panes after its limits change (they are per account).
+ */
+export function refreshCostDisplays(accountKey?: string): void {
   for (const instance of instances.values()) {
     if (getProviderCapabilities(instance.providerId)?.costTracking === false) continue;
+    if (accountKey !== undefined && accountKeyOf(instance) !== accountKey) continue;
+    instance.limitsStale = true;
     updateCostDisplay(instance.sessionId, getCost(instance.sessionId));
   }
+}
+
+/** Rail colour state shared by the context meter and the limit bars (same 70/90 cut-offs). */
+function railSeverity(pct: number): 'ok' | 'warn' | 'crit' {
+  const severity = getContextSeverity(pct);
+  return severity === 'critical' ? 'crit' : severity === 'warning' ? 'warn' : 'ok';
+}
+
+function span(className: string, text?: string): HTMLSpanElement {
+  const el = document.createElement('span');
+  el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+/** Append `nodes` to `parent` with a `·` between each. */
+function appendDotted(parent: HTMLElement, nodes: HTMLElement[]): void {
+  nodes.forEach((node, i) => {
+    if (i > 0) parent.appendChild(span('ssl-dot', '·'));
+    parent.appendChild(node);
+  });
+}
+
+const LIMIT_LABELS: Record<LimitKey, { short: string; long: string }> = {
+  five_hour: { short: '5h', long: '5-hour limit' },
+  seven_day: { short: '7d', long: '7-day limit' },
+  spend_limit: { short: 'spend', long: 'Spend limit' },
+};
+
+function formatUsd(n: number): string {
+  return `$${Math.round(n).toLocaleString()}`;
+}
+
+/** `$271 / $500` for a gateway spend window that carries dollars, else null. */
+function spendText(w: LimitWindow, sep: string): string | null {
+  return w.usedUsd !== undefined && w.limitUsd !== undefined ? `${formatUsd(w.usedUsd)}${sep}${formatUsd(w.limitUsd)}` : null;
+}
+
+function usageLimitsTooltip(accountKey: string): string {
+  return getRateLimits(accountKey).map((w) => {
+    const pct = `${Math.round(w.usedPercentage)}%`;
+    const spend = spendText(w, ' of ');
+    const used = spend ? `${spend} (${pct})` : `${pct} used`;
+    const reset = w.resetsAt !== undefined ? ` · resets in ${formatResetIn(w.resetsAt)}` : '';
+    return `${LIMIT_LABELS[w.key].long}: ${used}${reset}`;
+  }).join('\n');
+}
+
+/**
+ * Plan usage limits segment: `5h ▬ 42% · 7d ▬ 18%` (or `spend ▬ $271 / $500`).
+ * Null when the preference is off or Claude sent no live windows for this
+ * account (API-key logins, before any tab's first reply), so the segment and
+ * its rule disappear. Its hover card text is built when the card opens so the
+ * reset countdown is current; the node survives cost ticks (see `limitsSeg`).
+ */
+function buildUsageLimits(accountKey: string): HTMLElement | null {
+  if (appState.preferences.showUsageLimits === false) return null;
+  const windows = getRateLimits(accountKey);
+  if (windows.length === 0) return null;
+
+  const seg = span('ssl-limits seg');
+  appendDotted(seg, windows.map((w) => {
+    const lim = span('ssl-lim');
+    lim.dataset.sev = railSeverity(w.usedPercentage);
+    const mini = span('ssl-mini');
+    const fill = span('ssl-mini-fill');
+    fill.style.width = `${w.usedPercentage}%`;
+    mini.appendChild(fill);
+    lim.append(
+      span('ssl-lim-key', LIMIT_LABELS[w.key].short),
+      mini,
+      span('ssl-lim-val', spendText(w, ' / ') ?? `${Math.round(w.usedPercentage)}%`),
+    );
+    return lim;
+  }));
+  // The app's hover card, not a native `title`, which never showed on this segment.
+  // Text is built when the card opens, so the reset countdown is current.
+  attachHoverCard(seg, () => usageLimitsTooltip(accountKey));
+  return seg;
 }
 
 export function updateCostDisplay(sessionId: string, cost: CostInfo | null): void {
@@ -519,10 +625,25 @@ export function updateCostDisplay(sessionId: string, cost: CostInfo | null): voi
   const el = instance.element.querySelector('.cost-display') as HTMLElement | null;
   if (!el) return;
 
-  // Rebuild the rail's right cluster: [profile pill] · [model] · [cost] | [in/out].
+  // Rebuild the rail's right cluster: [usage limits] | [profile pill] · [model] · [cost] | [in/out].
   // Separators are only inserted between segments that are actually present.
-  el.replaceChildren();
+  // The cached limits segment is never detached here: this runs on nearly every
+  // statusLine payload, and re-inserting the node under the pointer would fire
+  // mouseleave/mouseenter and restart (or drop) its hover card.
+  if (instance.limitsStale) {
+    instance.limitsSeg = buildUsageLimits(accountKeyOf(instance));
+    instance.limitsStale = false;
+  }
+  for (const child of Array.from(el.children)) {
+    if (child !== instance.limitsSeg) child.remove();
+  }
   const segs: HTMLElement[] = [];
+
+  if (instance.limitsSeg) {
+    // Attach only if not already here: re-appending an existing child re-inserts it.
+    if (instance.limitsSeg.parentElement !== el) el.appendChild(instance.limitsSeg);
+    el.appendChild(span('ssl-vrule'));
+  }
 
   const profileName = resolveProfileName(instance.providerId, instance.configDir);
   if (profileName) {
@@ -542,15 +663,7 @@ export function updateCostDisplay(sessionId: string, cost: CostInfo | null): voi
   costEl.textContent = `$${(cost?.totalCostUsd ?? 0).toFixed(4)}`;
   segs.push(costEl);
 
-  segs.forEach((seg, i) => {
-    if (i > 0) {
-      const dot = document.createElement('span');
-      dot.className = 'ssl-dot';
-      dot.textContent = '·';
-      el.appendChild(dot);
-    }
-    el.appendChild(seg);
-  });
+  appendDotted(el, segs);
 
   // `total_output_tokens` is per-turn and regresses at each turn boundary;
   // hold the session peak so the displayed "out" only ever ratchets up.
@@ -558,9 +671,7 @@ export function updateCostDisplay(sessionId: string, cost: CostInfo | null): voi
   const outTokens = instance.peakOutputTokens;
 
   if (cost && (cost.totalInputTokens > 0 || outTokens > 0)) {
-    const vrule = document.createElement('span');
-    vrule.className = 'ssl-vrule';
-    el.appendChild(vrule);
+    el.appendChild(span('ssl-vrule'));
     const io = document.createElement('span');
     io.className = 'ssl-io seg';
     io.textContent = `${formatTokens(cost.totalInputTokens)} in / ${formatTokens(outTokens)} out`;
@@ -609,8 +720,7 @@ export function updateContextDisplay(sessionId: string, info: ContextWindowInfo)
   el.title = `${info.totalTokens.toLocaleString()} / ${info.contextWindowSize.toLocaleString()} tokens`;
 
   // Context-fill state drives the meter hue (iris → amber → red) on the whole bar.
-  const severity = getContextSeverity(pct);
-  const state = severity === 'critical' ? 'crit' : severity === 'warning' ? 'warn' : 'ok';
+  const state = railSeverity(pct);
   const bar = instance.element.querySelector('.session-status-bar') as HTMLElement | null;
   if (bar) bar.dataset.state = state;
 

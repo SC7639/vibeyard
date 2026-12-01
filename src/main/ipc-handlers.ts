@@ -6,7 +6,7 @@ import { execSync } from 'child_process';
 import { spawnPty, spawnShellPty, writePty, resizePty, killPty, isSilencedExit, getPtyCwd } from './pty-manager';
 import { addMcpServer, removeMcpServer } from './claude-cli';
 import type { McpServerConfig } from './claude-cli';
-import { loadState, saveState, PersistedState } from './store';
+import { loadState, saveState, saveRendererState, PersistedState } from './store';
 import { readBackgroundImageBuffer, BACKGROUND_IMAGE_EXT_TO_MIME } from './background-image-read';
 import { startWatching, cleanupSessionStatus, resyncAllSessions } from './hook-status';
 import { startCodexSessionWatcher, registerPendingCodexSession, unregisterCodexSession } from './codex-session-watcher';
@@ -16,6 +16,10 @@ import { watchDir, unwatchDir, setFileWatcherWindow } from './file-watcher';
 import { registerMcpHandlers } from './mcp-ipc-handlers';
 import { checkForUpdates, quitAndInstall } from './auto-updater';
 import { createAppMenu } from './menu';
+import { createCtlServer, type CtlServer } from './ctl-server';
+import { resolveCtlToken } from './ctl-tokens';
+import { CTL_COMMANDS_DIR, CTL_COMMANDS_ROOT } from './ctl-paths';
+import type { CtlResult } from '../shared/ctl-protocol';
 import { getProvider, getProviderMeta, getAllProviderMetas, getAllProviders } from './providers/registry';
 import { buildHandoffPrompt } from './providers/resume-handoff';
 import { searchSessions } from './session-deep-search';
@@ -26,8 +30,8 @@ import { isGhAvailable, listPullRequests, listIssues, detectRepo } from './githu
 import { expandUserPath, isBinaryBuffer, isLikelyBinaryFile, isMacPackagePath, BINARY_SNIFF_BYTES } from './fs-utils';
 import { isLinux, isMac, isWin } from './platform';
 import { listProfiles as listChromeProfiles, runImport as runChromeImport, clearImportedCookies, getCookieCount } from './chrome-import/importer';
-import type { ChromeImportOptions, ChromeImportProgress, ClipboardSource } from '../shared/types';
-import { shouldWarnStatusLine } from './settings-guard';
+import type { ChromeImportOptions, ChromeImportProgress, ClipboardSource, DeepSearchScope } from '../shared/types';
+import { getStatusLineConsent, shouldWarnStatusLine } from './settings-guard';
 import { buildVibeyardignoreMatcher } from './vibeyardignore';
 import { setCloseConfirmed } from './close-state';
 import { provisionProfileDir } from './profiles';
@@ -142,6 +146,9 @@ function enumerateProjectFiles(resolvedCwd: string): string[] {
   }
 }
 
+let ctlServer: CtlServer | null = null;
+export function getCtlServer(): CtlServer | null { return ctlServer; }
+
 let hookWatcherStarted = false;
 
 export function resetHookWatcher(): void {
@@ -149,7 +156,7 @@ export function resetHookWatcher(): void {
 }
 
 export function registerIpcHandlers(): void {
-  ipcMain.handle('pty:create', async (_event, sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs: string, providerId: ProviderId = 'claude', initialPrompt?: string, systemPrompt?: string, envVars: string = '', configDir?: string) => {
+  ipcMain.handle('pty:create', async (_event, sessionId: string, cwd: string, cliSessionId: string | null, isResume: boolean, extraArgs: string, providerId: ProviderId = 'claude', initialPrompt?: string, systemPrompt?: string, envVars: string = '', configDir?: string, cliName?: string) => {
     const win = BrowserWindow.getAllWindows()[0];
     if (!win) return;
 
@@ -192,18 +199,19 @@ export function registerIpcHandlers(): void {
           w.webContents.send('pty:exit', sessionId, exitCode, signal);
         }
       },
-      configDir
+      configDir,
+      cliName
     );
 
     // Validate after spawnPty — Copilot installs per-project hooks there, so
     // validating earlier would see an empty config on a project's first spawn.
     if (provider.meta.capabilities.hookStatus) {
       const validation = provider.validateSettings(cwd, configDir);
-      const prefs = loadState().preferences;
+      const { consent, command } = getStatusLineConsent(loadState().preferences, configDir);
       const statusLineIssue = shouldWarnStatusLine(
         validation.statusLine,
-        prefs.statusLineConsent,
-        prefs.statusLineConsentCommand,
+        consent,
+        command,
         validation.foreignStatusLineCommand,
       );
       const hooksIssue = validation.hooks !== 'complete';
@@ -299,7 +307,7 @@ export function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('store:save', (_event, state: PersistedState) => {
-    saveState(state);
+    saveRendererState(state);
   });
 
   // Provision (create) a profile's config dir. Returns the resolved absolute
@@ -404,8 +412,8 @@ export function registerIpcHandlers(): void {
     event.returnValue = transcriptExists(providerId, cliSessionId, projectPath, configDir);
   });
 
-  ipcMain.handle('session:deepSearch', (_event, query: string) => {
-    return searchSessions(query);
+  ipcMain.handle('session:deepSearch', (_event, query: string, scope?: DeepSearchScope) => {
+    return searchSessions(query, scope);
   });
 
   ipcMain.handle('provider:checkBinary', (_event, providerId: ProviderId = 'claude') => {
@@ -909,4 +917,19 @@ export function registerIpcHandlers(): void {
   });
 
   registerMcpHandlers();
+
+  ctlServer = createCtlServer({
+    commandsRoot: CTL_COMMANDS_ROOT,
+    commandsDir: CTL_COMMANDS_DIR,
+    resolveToken: resolveCtlToken,
+    dispatch: (reqId, callerId, command) => {
+      const w = BrowserWindow.getAllWindows()[0];
+      if (w && !w.isDestroyed()) w.webContents.send('ctl:command', reqId, callerId, command);
+    },
+  });
+  ipcMain.on('ctl:setEnabled', (_event, enabled: boolean) => {
+    if (enabled) ctlServer?.start(); else ctlServer?.stop();
+  });
+  ipcMain.on('ctl:rendererReady', () => ctlServer?.onRendererReady());
+  ipcMain.on('ctl:reply', (_event, reqId: string, result: CtlResult) => ctlServer?.reply(reqId, result));
 }

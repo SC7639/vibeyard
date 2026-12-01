@@ -60,6 +60,15 @@ describe('ClaudeOllamaProvider', () => {
     expect(args).toEqual(['--model', DEFAULT_CLAUDE_OLLAMA_PREFERENCES.defaultModel]);
   });
 
+  it('forwards the system prompt and CLI session name to the Claude args', () => {
+    // buildArgs is overridden here, so the fields the base provider maps to
+    // flags (Team system prompt, vibeyard-ctl --name) must still pass through.
+    const args = p.buildArgs({ cliSessionId: null, isResume: false, extraArgs: '', systemPrompt: 'be brief', cliName: 'worker one' });
+    expect(args[args.indexOf('--append-system-prompt') + 1]).toBe('be brief');
+    expect(args[args.indexOf('--name') + 1]).toBe('worker one');
+    expect(args.slice(-2)).toEqual(['--model', DEFAULT_CLAUDE_OLLAMA_PREFERENCES.defaultModel]);
+  });
+
   it('does not add a second --model when extraArgs sets it', () => {
     const args = p.buildArgs({ cliSessionId: null, isResume: false, extraArgs: '--model glm-4.7-flash' });
     const modelFlags = args.filter((a) => a === '--model');

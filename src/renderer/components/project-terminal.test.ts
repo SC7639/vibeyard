@@ -262,7 +262,7 @@ describe('shell terminal surface follows the backdrop', () => {
     vi.stubGlobal('requestAnimationFrame', (cb: () => void) => cb());
   });
 
-  async function openShell(): Promise<{ options: Record<string, unknown>; webglAddon: unknown }> {
+  async function openShell(): Promise<{ options: Record<string, unknown>; usesWebgl: boolean }> {
     const { appState } = await import('../state.js');
     const { initProjectTerminal, getShellTerminalInstance, getActiveShellSessionId } = await import('./project-terminal.js');
 
@@ -274,7 +274,8 @@ describe('shell terminal surface follows the backdrop', () => {
     stateHandlers['state-loaded']?.forEach(cb => cb());
 
     const instance = getShellTerminalInstance(getActiveShellSessionId()!)!;
-    return { options: (instance.terminal as unknown as FakeTerminal).options, webglAddon: instance.webglAddon };
+    const { terminalUsesWebgl } = await import('./terminal-utils.js');
+    return { options: (instance.terminal as unknown as FakeTerminal).options, usesWebgl: terminalUsesWebgl(instance.terminal) };
   }
 
   it('opens xterm translucent and skips WebGL while a backdrop is active', async () => {
@@ -282,11 +283,11 @@ describe('shell terminal surface follows the backdrop', () => {
     appState.preferences.terminalBackgroundMode = 'preset';
     appState.preferences.terminalBackgroundSurfaceAlpha = 0.4;
 
-    const { options, webglAddon } = await openShell();
+    const { options, usesWebgl } = await openShell();
 
     expect(options.allowTransparency).toBe(true);
     expect((options.theme as { background: string }).background).toBe('rgba(0,0,0,0.4)');
-    expect(webglAddon).toBeNull();
+    expect(usesWebgl).toBe(false);
   });
 
   it('keeps the translucent surface when the theme is re-applied', async () => {
@@ -305,8 +306,8 @@ describe('shell terminal surface follows the backdrop', () => {
     const { appState } = await import('../state.js');
     appState.preferences.terminalBackgroundMode = 'none';
 
-    const { webglAddon } = await openShell();
+    const { usesWebgl } = await openShell();
 
-    expect(webglAddon).not.toBeNull();
+    expect(usesWebgl).toBe(true);
   });
 });

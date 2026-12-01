@@ -3,19 +3,21 @@ import { initSidebar, promptNewProject } from './components/sidebar.js';
 import { initTabBar } from './components/tab-bar.js';
 import { initSplitLayout } from './components/split-layout.js';
 import { initKeybindings } from './keybindings.js';
-import { handlePtyData, destroyTerminal, updateCostDisplay, updateContextDisplay, applyThemeToAllTerminals, refreshProfileLabels, getAllInstances, fitAllVisible } from './components/terminal-pane.js';
+import { handlePtyData, destroyTerminal, updateCostDisplay, updateContextDisplay, applyThemeToAllTerminals, refreshCostDisplays, rateLimitAccountKey, getAllInstances, fitAllVisible } from './components/terminal-pane.js';
 import { getEffectiveTerminalFontSize, applyXtermFontSize } from './terminal-font-size.js';
 import { refreshTerminalBackdropFromPreferences } from './terminal-backdrop.js';
 import { initAppearanceProfileToast } from './components/toast.js';
-import { setIdle, setHookStatus, notifyInterrupt } from './session-activity.js';
+import { setIdle, setHookStatus, notifyInterrupt, setBackgroundTasks } from './session-activity.js';
 import { parseCost, setCostData, onChange as onCostChange } from './session-cost.js';
 import { applyCliSessionName } from './session-title.js';
 import { setContextData, onChange as onContextChange } from './session-context.js';
+import { setRateLimits, onChange as onRateLimitsChange } from './account-rate-limits.js';
 import { initNotificationSound } from './notification-sound.js';
 import { initNotificationDesktop } from './notification-desktop.js';
 import { init as initSessionUnread } from './session-unread.js';
 import { init as initGithubUnread } from './github-unread.js';
 import { initProjectTerminal, handleShellPtyData, handleShellPtyExit, isShellSessionId, applyThemeToAllShells, applyShellTerminalsFontSize } from './components/project-terminal.js';
+import { syncTerminalRenderers } from './components/terminal-utils.js';
 import { startPolling as startGitPolling } from './git-status.js';
 import { initDebugPanel, logDebugEvent } from './components/debug-panel.js';
 import { initGitPanel } from './components/git-panel.js';
@@ -25,6 +27,7 @@ import { initUpdateBanner } from './components/update-banner.js';
 import { initSessionHistory } from './components/session-history.js';
 import { captureInitialContext } from './session-insights.js';
 import { initInsightAlert } from './components/insight-alert.js';
+import { initCtlBridge } from './ctl-bridge.js';
 import { initToolDetector } from './tools/missing-tool-detector.js';
 import { initToolAlert } from './components/tool-alert.js';
 import { initLargeFileDetector } from './tools/large-file-detector.js';
@@ -100,6 +103,8 @@ async function main(): Promise<void> {
     if (!appState.hasSession(sessionId)) return;
     logDebugEvent('costData', sessionId, costData);
     setCostData(sessionId, costData);
+    const accountKey = rateLimitAccountKey(sessionId);
+    if (accountKey !== null) setRateLimits(accountKey, costData.rate_limits);
     const contextBefore = getContext(sessionId);
     setContextData(sessionId, costData.context_window);
     captureInitialContext(sessionId, costData.context_window);
@@ -126,6 +131,9 @@ async function main(): Promise<void> {
     }
   });
 
+  // Limits are per account: one tab's report repaints every tab on that profile.
+  onRateLimitsChange(refreshCostDisplays);
+
   onCostChange((sessionId, cost) => {
     updateCostDisplay(sessionId, cost);
     appState.updateSessionCost(sessionId, cost);
@@ -140,6 +148,12 @@ async function main(): Promise<void> {
     if (!appState.hasSession(sessionId)) return;
     logDebugEvent('hookStatus', sessionId, hookName ? `${hookName}: ${status}` : status);
     setHookStatus(sessionId, status, hookName);
+  });
+
+  window.vibeyard.session.onBackgroundTasks((sessionId, tasks) => {
+    if (!appState.hasSession(sessionId)) return;
+    logDebugEvent('backgroundTasks', sessionId, { count: tasks.length });
+    setBackgroundTasks(sessionId, tasks);
   });
 
   window.vibeyard.session.onInspectorEvents((sessionId, events) => {
@@ -235,6 +249,7 @@ async function main(): Promise<void> {
   // Persisted choice wins; otherwise fall back to the OS language and persist
   // it so future launches start in the same locale.
   initI18n();
+  initCtlBridge();
 
   // Apply theme from loaded preferences
   const initialTheme = appState.preferences.theme ?? 'dark';
@@ -266,12 +281,20 @@ async function main(): Promise<void> {
     applyThemeToAllTerminals(theme);
     applyThemeToAllShells(theme);
     applyThemeToAllRemoteTerminals(theme);
+    // One call covers session panes, project shells and remote panes — they all
+    // register with the same renderer registry. Cheap when nothing changed: the
+    // per-terminal sync early-returns on a renderer that already matches.
+    syncTerminalRenderers();
 
     // Titles already on disk produce no new fs event (the hook writes only on
     // change), so re-enabling auto-naming needs an explicit replay.
     const autoTitle = appState.preferences.autoTitleEnabled;
     if (autoTitle && !lastAutoTitle) window.vibeyard.session.resyncStatus();
     lastAutoTitle = autoTitle;
+
+    // Status-bar display prefs (usage limits) live in the cost cluster. Repainting
+    // it is cheap and idempotent, so no per-pref change tracking.
+    refreshCostDisplays();
 
     const newLocale = appState.preferences.locale;
     if (newLocale && newLocale !== lastLocale) {
@@ -282,7 +305,7 @@ async function main(): Promise<void> {
     }
   });
   // Adding/removing a profile changes whether the status-line profile label is shown.
-  appState.on('profiles-changed', () => refreshProfileLabels());
+  appState.on('profiles-changed', () => refreshCostDisplays());
 
   const savedZoom = getZoomFactor();
   if (savedZoom !== 1.0) window.vibeyard.zoom.set(savedZoom);

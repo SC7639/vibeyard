@@ -33,6 +33,8 @@ export class ClaudeOllamaProvider extends ClaudeProvider {
     isResume: boolean;
     extraArgs: string;
     initialPrompt?: string;
+    systemPrompt?: string;
+    cliName?: string;
   }): string[] {
     const args = super.buildArgs(opts);
     if (!args.includes('--model')) {

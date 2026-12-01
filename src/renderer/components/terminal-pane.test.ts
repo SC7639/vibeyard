@@ -102,6 +102,10 @@ vi.mock('./terminal-context-menu.js', () => ({
   showTerminalContextMenu: vi.fn(),
 }));
 
+vi.mock('./hover-card.js', () => ({
+  attachHoverCard: vi.fn(),
+}));
+
 class FakeClassList {
   private values = new Set<string>();
 
@@ -266,7 +270,7 @@ describe('terminal pending prompt injection', () => {
     setPendingPrompt('claude-1', 'fix the bug');
     await spawnTerminal('claude-1');
 
-    expect(mockPtyCreate).toHaveBeenCalledWith('claude-1', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenCalledWith('claude-1', '/project', null, false, '', 'claude', 'fix the bug', undefined, '', undefined, undefined);
     expect(mockPtyWrite).not.toHaveBeenCalled();
   });
 
@@ -278,7 +282,7 @@ describe('terminal pending prompt injection', () => {
     setPendingPrompt('codex-1', 'fix the bug');
     await spawnTerminal('codex-1');
 
-    expect(mockPtyCreate).toHaveBeenCalledWith('codex-1', '/project', null, false, '', 'codex', 'fix the bug', undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenCalledWith('codex-1', '/project', null, false, '', 'codex', 'fix the bug', undefined, '', undefined, undefined);
     expect(mockPtyWrite).not.toHaveBeenCalled();
   });
 
@@ -289,7 +293,7 @@ describe('terminal pending prompt injection', () => {
     createTerminalPane('claude-2', '/project', null, false, '', 'claude');
     await spawnTerminal('claude-2');
 
-    expect(mockPtyCreate).toHaveBeenCalledWith('claude-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined);
+    expect(mockPtyCreate).toHaveBeenCalledWith('claude-2', '/project', null, false, '', 'claude', undefined, undefined, '', undefined, undefined);
   });
 
   it('does not inject pending prompt from PTY output', async () => {
@@ -302,6 +306,22 @@ describe('terminal pending prompt injection', () => {
     handlePtyData('codex-2', 'some output');
     await vi.runAllTimersAsync();
     expect(mockPtyWrite).not.toHaveBeenCalled();
+  });
+
+  it('passes a pending CLI name to pty.create on the first spawn only', async () => {
+    const { createTerminalPane, setPendingCliName, spawnTerminal, getTerminalInstance } = await import('./terminal-pane.js');
+    const mockPtyCreate = (window as any).vibeyard.pty.create;
+
+    createTerminalPane('claude-n', '/project', null, false, '', 'claude');
+    setPendingCliName('claude-n', 'DR-1 bug "x"');
+    await spawnTerminal('claude-n');
+    expect(mockPtyCreate).toHaveBeenLastCalledWith('claude-n', '/project', null, false, '', 'claude', undefined, undefined, '', undefined, 'DR-1 bug "x"');
+
+    // A later spawn of the same pane (e.g. a respawn) resumes and must not re-pass the name.
+    getTerminalInstance('claude-n')!.spawned = false;
+    await spawnTerminal('claude-n');
+    expect(mockPtyCreate).toHaveBeenCalledTimes(2);
+    expect(mockPtyCreate).toHaveBeenLastCalledWith('claude-n', '/project', null, true, '', 'claude', undefined, undefined, '', undefined, undefined);
   });
 });
 
@@ -771,6 +791,97 @@ describe('profile label in status-line cost string', () => {
     expect(io()).toBe('5000 in / 300 out');
   });
 
+  it('leads the cost cluster with plan usage limits, and drops them when the preference is off', async () => {
+    const { appState } = await import('../state.js');
+    const { setRateLimits } = await import('../account-rate-limits.js');
+    const { createTerminalPane, refreshCostDisplays } = await import('./terminal-pane.js');
+    const instance = makePane(createTerminalPane, 'pb-lim', 'claude', undefined);
+    const cd = () => instance.element.querySelector('.cost-display')!;
+    const inAnHour = Math.floor(Date.now() / 1000) + 3600;
+
+    // No data (API-key login, or before the first reply): no segment.
+    expect(cd().querySelector('.ssl-limits')).toBeNull();
+
+    setRateLimits('claude:', {
+      five_hour: { used_percentage: 78, resets_at: inAnHour },
+      seven_day: { used_percentage: 18, resets_at: inAnHour + 86400 },
+    });
+    refreshCostDisplays('claude:');
+    const lims = cd().querySelector('.ssl-limits')!;
+    expect(lims).not.toBeNull();
+    expect(cd().children[0]).toBe(lims);
+    expect(cd().children[1].className).toBe('ssl-vrule');
+    const five = lims.children[0];
+    expect(five.dataset.sev).toBe('warn');
+    expect(five.children.map((c: any) => c.textContent)).toEqual(['5h', '', '78%']);
+    expect(lims.children[2].children[2].textContent).toBe('18%');
+
+    appState.preferences.showUsageLimits = false;
+    refreshCostDisplays();
+    expect(cd().querySelector('.ssl-limits')).toBeNull();
+    appState.preferences.showUsageLimits = true;
+  });
+
+  it('keeps the limits segment attached across cost ticks so its hover card can show', async () => {
+    const { setRateLimits } = await import('../account-rate-limits.js');
+    const { attachHoverCard } = await import('./hover-card.js');
+    const { createTerminalPane, refreshCostDisplays, updateCostDisplay } = await import('./terminal-pane.js');
+    const instance = makePane(createTerminalPane, 'pb-lim-hover', 'claude', '/cfg/hover');
+    const cd = () => instance.element.querySelector('.cost-display')!;
+    setRateLimits('claude:/cfg/hover', { five_hour: { used_percentage: 59, resets_at: Math.floor(Date.now() / 1000) + 3600 } });
+    refreshCostDisplays('claude:/cfg/hover');
+
+    const lims = cd().querySelector('.ssl-limits')!;
+    // The hover card's text is built lazily, so the countdown is current when shown.
+    const call = vi.mocked(attachHoverCard).mock.calls.find(([target]) => target === lims)!;
+    expect(typeof call[1]).toBe('function');
+    expect((call[1] as () => string)()).toMatch(/^5-hour limit: 59% used · resets in [0-9hm ]+$/);
+    const removeSpy = vi.spyOn(lims, 'remove');
+    const replaceSpy = vi.spyOn(cd(), 'replaceChildren');
+    const appendSpy = vi.spyOn(cd(), 'appendChild');
+
+    const cost = {
+      totalCostUsd: 1, totalInputTokens: 10, totalOutputTokens: 5,
+      cacheReadTokens: 0, cacheCreationTokens: 0, totalDurationMs: 0, totalApiDurationMs: 0, model: 'Opus',
+    };
+    updateCostDisplay('pb-lim-hover', cost);
+    updateCostDisplay('pb-lim-hover', { ...cost, totalDurationMs: 1000 });
+
+    // Never detached or re-inserted (either would cancel a pending tooltip).
+    expect(removeSpy).not.toHaveBeenCalled();
+    expect(replaceSpy).not.toHaveBeenCalled();
+    expect(appendSpy).not.toHaveBeenCalledWith(lims);
+    expect(cd().children[0]).toBe(lims);
+    expect(cd().children[1].className).toBe('ssl-vrule');
+    expect(cd().querySelector('.ssl-cost')!.textContent).toBe('$1.0000');
+  });
+
+  it('repaints every tab on the account, and only that account', async () => {
+    const { setRateLimits } = await import('../account-rate-limits.js');
+    const { createTerminalPane, refreshCostDisplays, rateLimitAccountKey } = await import('./terminal-pane.js');
+    const a = makePane(createTerminalPane, 'acct-a', 'claude', '/cfg/work');
+    const b = makePane(createTerminalPane, 'acct-b', 'claude', '/cfg/work');
+    const other = makePane(createTerminalPane, 'acct-c', 'claude', undefined);
+    expect(rateLimitAccountKey('acct-a')).toBe('claude:/cfg/work');
+    expect(rateLimitAccountKey('acct-c')).toBe('claude:');
+    expect(rateLimitAccountKey('nope')).toBeNull();
+
+    setRateLimits('claude:/cfg/work', { five_hour: { used_percentage: 40 } });
+    refreshCostDisplays('claude:/cfg/work');
+    const has = (p: any) => p.element.querySelector('.cost-display')!.querySelector('.ssl-limits') !== null;
+    expect([has(a), has(b), has(other)]).toEqual([true, true, false]);
+  });
+
+  it('shows gateway spend in dollars when Claude sends them', async () => {
+    const { setRateLimits } = await import('../account-rate-limits.js');
+    const { createTerminalPane, refreshCostDisplays } = await import('./terminal-pane.js');
+    const instance = makePane(createTerminalPane, 'pb-spend', 'claude', '/cfg/gw');
+    setRateLimits('claude:/cfg/gw', { spend_limit: { used_percentage: 54, used_usd: 271.4, limit_usd: 500 } });
+    refreshCostDisplays('claude:/cfg/gw');
+    const lim = instance.element.querySelector('.ssl-lim')!;
+    expect(lim.children.map((c: any) => c.textContent)).toEqual(['spend', '', '$271 / $500']);
+  });
+
   it('ignores profiles belonging to a different provider', async () => {
     const { appState } = await import('../state.js');
     const { createTerminalPane } = await import('./terminal-pane.js');
@@ -782,16 +893,16 @@ describe('profile label in status-line cost string', () => {
     expect(costParts(instance)).toEqual({ pill: null, cost: '$0.0000' });
   });
 
-  it('refreshProfileLabels re-renders the prefix after a second profile is added', async () => {
+  it('refreshCostDisplays re-renders the prefix after a second profile is added', async () => {
     const { appState } = await import('../state.js');
-    const { createTerminalPane, refreshProfileLabels } = await import('./terminal-pane.js');
+    const { createTerminalPane, refreshCostDisplays } = await import('./terminal-pane.js');
     appState.profiles.push(makeProfile('work', 'Work'));
 
     const instance = makePane(createTerminalPane, 'pb-5', 'claude', '/cfg/work');
     expect(costParts(instance)).toEqual({ pill: null, cost: '$0.0000' });
 
     appState.profiles.push(makeProfile('personal', 'Personal'));
-    refreshProfileLabels();
+    refreshCostDisplays();
 
     const cd = instance.element.querySelector('.cost-display')!;
     expect(cd.querySelector('.ssl-pill')!.textContent).toBe('Work');
@@ -986,7 +1097,8 @@ describe('terminal surface follows the backdrop', () => {
     createTerminalPane('surface-3', '/project', null, false, '', 'claude');
     attachToContainer('surface-3', container);
 
-    expect(getTerminalInstance('surface-3')!.webglAddon).toBeNull();
+    const { terminalUsesWebgl } = await import('./terminal-utils.js');
+    expect(terminalUsesWebgl(getTerminalInstance('surface-3')!.terminal)).toBe(false);
   });
 
   it('loads WebGL at open when no backdrop is set', async () => {
@@ -996,7 +1108,8 @@ describe('terminal surface follows the backdrop', () => {
     createTerminalPane('surface-4', '/project', null, false, '', 'claude');
     attachToContainer('surface-4', container);
 
-    expect(getTerminalInstance('surface-4')!.webglAddon).not.toBeNull();
+    const { terminalUsesWebgl } = await import('./terminal-utils.js');
+    expect(terminalUsesWebgl(getTerminalInstance('surface-4')!.terminal)).toBe(true);
   });
 
   it('keeps the translucent surface when the theme is re-applied', async () => {

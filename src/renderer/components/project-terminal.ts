@@ -6,10 +6,7 @@ import { appState } from '../state.js';
 import { fitAllVisible } from './terminal-pane.js';
 import { destroySearchBar, hideSearchBar } from './search-bar.js';
 import { shortcutManager, displayKeys } from '../shortcuts.js';
-import { attachClipboardCopyHandler, attachCopyOnSelect, collapseArmedTextareaOnContextMenu, loadWebglWithFallback } from './terminal-utils.js';
-import type { WebglAddon } from '@xterm/addon-webgl';
-import type { Preferences } from '../../shared/types.js';
-import { backdropIsActive } from '../terminal-background-helpers.js';
+import { attachClipboardCopyHandler, attachCopyOnSelect, collapseArmedTextareaOnContextMenu, initTerminalRenderer, releaseTerminalRenderer } from './terminal-utils.js';
 import { getEffectiveTerminalFontSize, applyXtermFontSize } from '../terminal-font-size.js';
 import { esc } from '../dom-utils.js';
 
@@ -18,7 +15,6 @@ interface ShellTerminalInstance {
   label: string;
   terminal: Terminal;
   /** Tracked so the backdrop can dispose it (WebGL can't render a transparent surface). */
-  webglAddon?: WebglAddon | null;
   fitAddon: FitAddon;
   searchAddon: SearchAddon;
   element: HTMLDivElement;
@@ -137,8 +133,9 @@ function activateShellInstance(instance: ShellTerminalInstance): void {
     instance.terminal.open(instance.element);
     attachCopyOnSelect(instance.terminal);
     collapseArmedTextareaOnContextMenu(instance.terminal);
-    // WebGL paints opaque cell backgrounds, which would hide the backdrop.
-    instance.webglAddon = backdropIsActive(appState.preferences) ? null : loadWebglWithFallback(instance.terminal);
+    // Picks DOM vs WebGL: WebGL paints opaque cell backgrounds (hides the backdrop)
+    // and cannot reorder bidi text, so either preference forces the DOM renderer.
+    initTerminalRenderer(instance.terminal);
   }
   instance.element.style.display = '';
 
@@ -225,6 +222,7 @@ function closeShell(projectId: string, shellId: string): void {
 
   destroySearchBar(instance.sessionId);
   window.vibeyard.pty.kill(instance.sessionId);
+  releaseTerminalRenderer(instance.terminal);
   instance.terminal.dispose();
   instance.element.remove();
   list.splice(idx, 1);
@@ -346,6 +344,7 @@ function destroyAllShells(projectId: string): void {
   for (const instance of list) {
     destroySearchBar(instance.sessionId);
     window.vibeyard.pty.kill(instance.sessionId);
+    releaseTerminalRenderer(instance.terminal);
     instance.terminal.dispose();
     instance.element.remove();
   }
@@ -489,24 +488,6 @@ export function applyShellTerminalsSurface(background: string): void {
   for (const [, list] of shells) {
     for (const inst of list) {
       inst.terminal.options.theme = { ...inst.terminal.options.theme, background };
-    }
-  }
-}
-
-/** Enable WebGL when no backdrop is active; dispose it when one is (WebGL renders opaque). */
-export function syncShellTerminalsWebglFromPreferences(prefs: Preferences): void {
-  const useWebgl = !backdropIsActive(prefs);
-  for (const [, list] of shells) {
-    for (const instance of list) {
-      if (!instance.terminal.element) continue;
-      if (useWebgl) {
-        if (!instance.webglAddon) {
-          instance.webglAddon = loadWebglWithFallback(instance.terminal);
-        }
-      } else if (instance.webglAddon) {
-        instance.webglAddon.dispose();
-        instance.webglAddon = null;
-      }
     }
   }
 }

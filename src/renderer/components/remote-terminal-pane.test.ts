@@ -206,7 +206,8 @@ describe('remote terminal surface follows the backdrop', () => {
     const options = (instance.terminal as unknown as FakeTerminal).options;
     expect(options.allowTransparency).toBe(true);
     expect((options.theme as { background: string }).background).toBe('rgba(0,0,0,0.4)');
-    expect(instance.webglAddon).toBeNull();
+    const { terminalUsesWebgl } = await import('./terminal-utils.js');
+    expect(terminalUsesWebgl(instance.terminal)).toBe(false);
   });
 
   it('keeps the translucent surface when the theme is re-applied', async () => {
@@ -234,6 +235,7 @@ describe('remote terminal surface follows the backdrop', () => {
     createRemoteTerminalPane('remote-plain', 'readonly', 80, 24, () => {});
     attachRemoteToContainer('remote-plain', new FakeElement() as unknown as HTMLElement);
 
-    expect(getRemoteTerminalInstance('remote-plain')!.webglAddon).not.toBeNull();
+    const { terminalUsesWebgl } = await import('./terminal-utils.js');
+    expect(terminalUsesWebgl(getRemoteTerminalInstance('remote-plain')!.terminal)).toBe(true);
   });
 });

@@ -4,7 +4,7 @@ import { applyZoom, getZoomFactor, ZOOM_STEPS } from '../../zoom.js';
 import { getEffectiveTerminalFontSize, TERMINAL_FONT_SIZE_OPTIONS } from '../../terminal-font-size.js';
 import { t } from '../../i18n.js';
 import type { PreferencesContext, SectionController } from './section.js';
-import { toggleRow } from './shared.js';
+import { sectionDesc, subheading, toggleRow } from './shared.js';
 import type { Preferences, TerminalBackgroundMode, TerminalBackdropPreferences } from '../../../shared/types.js';
 import { DEFAULT_ACTIVE_SESSION_STATUSES } from '../active-sessions-panel.js';
 import { TERMINAL_BG_PRESETS } from '../../terminal-background-helpers.js';
@@ -32,6 +32,8 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
   // Keep the profile list in sync when a profile/shortcut changes prefs while the modal is open.
   let unsubPrefsSync: (() => void) | null = null;
   let unsubProfilesSync: (() => void) | null = null;
+  let bidiTextCheckbox: HTMLInputElement | null = null;
+  let usageLimitsCheckbox: HTMLInputElement | null = null;
 
   function unsubZoom() {
     zoomPrefUnsub?.();
@@ -141,6 +143,20 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       zoomPrefUnsub = appState.on('preferences-changed', () => {
         zoomSelect?.setValue(String(getZoomFactor()));
       });
+
+      container.appendChild(subheading(t('appearance.terminal')));
+
+      const bidiText = toggleRow('pref-bidi-text', t('appearance.bidiText'), appState.preferences.bidiTextEnabled ?? false);
+      bidiTextCheckbox = bidiText.checkbox;
+      container.appendChild(bidiText.row);
+
+      container.appendChild(sectionDesc(t('appearance.bidiTextDesc')));
+
+      const usageLimits = toggleRow('pref-usage-limits', t('appearance.usageLimits'), appState.preferences.showUsageLimits ?? true);
+      usageLimitsCheckbox = usageLimits.checkbox;
+      container.appendChild(usageLimits.row);
+
+      container.appendChild(sectionDesc(t('appearance.usageLimitsDesc')));
 
       // --- Terminal backdrop ---
       const backdropHeading = document.createElement('div');
@@ -424,10 +440,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
         });
       }
 
-      const sidebarHeading = document.createElement('div');
-      sidebarHeading.className = 'preferences-subheading';
-      sidebarHeading.textContent = t('appearance.sidebarViews');
-      container.appendChild(sidebarHeading);
+      container.appendChild(subheading(t('appearance.sidebarViews')));
 
       const views = appState.preferences.sidebarViews ?? { gitPanel: true, sessionHistory: true, discussions: true, fileTree: true, activeSessions: true };
       const toggles: { key: keyof SidebarViews; label: string }[] = [
@@ -446,10 +459,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       }
       sidebarCheckboxes = checkboxes;
 
-      const statusHeading = document.createElement('div');
-      statusHeading.className = 'preferences-subheading';
-      statusHeading.textContent = t('appearance.activeSessionStatuses');
-      container.appendChild(statusHeading);
+      container.appendChild(subheading(t('appearance.activeSessionStatuses')));
 
       const statuses = appState.preferences.activeSessionStatuses ?? DEFAULT_ACTIVE_SESSION_STATUSES;
       const statusToggles: { key: keyof ActiveStatuses; label: string }[] = [
@@ -466,10 +476,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       }
       statusCheckboxes = statusBoxes;
 
-      const boardHeading = document.createElement('div');
-      boardHeading.className = 'preferences-subheading';
-      boardHeading.textContent = t('appearance.board');
-      container.appendChild(boardHeading);
+      container.appendChild(subheading(t('appearance.board')));
 
       const boardMetrics = toggleRow('pref-board-card-metrics', t('appearance.showMetricsOnCards'), appState.preferences.boardCardMetrics ?? true);
       boardCardMetricsCheckbox = boardMetrics.checkbox;
@@ -511,6 +518,12 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
           completed: statusCheckboxes.completed.checked,
         });
       }
+      if (bidiTextCheckbox && bidiTextCheckbox.checked !== (appState.preferences.bidiTextEnabled ?? false)) {
+        appState.setPreference('bidiTextEnabled', bidiTextCheckbox.checked);
+      }
+      if (usageLimitsCheckbox && usageLimitsCheckbox.checked !== (appState.preferences.showUsageLimits ?? true)) {
+        appState.setPreference('showUsageLimits', usageLimitsCheckbox.checked);
+      }
       if (boardCardMetricsCheckbox && boardCardMetricsCheckbox.checked !== (appState.preferences.boardCardMetrics ?? true)) {
         appState.setPreference('boardCardMetrics', boardCardMetricsCheckbox.checked);
       }
@@ -537,6 +550,8 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       // Re-apply the persisted backdrop so a cancelled live-preview is reverted
       // (on Save, appState already holds the new values, so this is a no-op paint).
       void refreshTerminalBackdropFromPreferences(appState.preferences);
+      bidiTextCheckbox = null;
+      usageLimitsCheckbox = null;
     },
   };
 }
