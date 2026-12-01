@@ -481,6 +481,10 @@
   accent-color: var(--accent);
 }
 
+.pref-slider-field .btn-secondary {
+  align-self: flex-start;
+}
+
 .pref-image-path {
   font-size: 11px;
   color: var(--text-muted);
@@ -535,7 +539,7 @@
   color: var(--text-primary);
 }
 
-.pref-profile-active-toolbar .modal-btn {
+.pref-profile-active-toolbar .btn-secondary {
   white-space: normal;
   text-align: center;
   align-self: flex-start;

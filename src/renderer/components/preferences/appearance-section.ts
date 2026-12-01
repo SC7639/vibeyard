@@ -205,7 +205,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
       backdropImageRow = document.createElement('div');
       backdropImageRow.className = 'pref-slider-field';
       const imgBtn = document.createElement('button');
-      imgBtn.className = 'modal-btn';
+      imgBtn.className = 'btn-secondary btn-sm';
       imgBtn.textContent = 'Choose image…';
       backdropImageLabel = document.createElement('div');
       backdropImageLabel.className = 'pref-image-path';
@@ -290,7 +290,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
         banner.appendChild(nameEl);
         const saveActiveBtn = document.createElement('button');
         saveActiveBtn.type = 'button';
-        saveActiveBtn.className = 'modal-btn';
+        saveActiveBtn.className = 'btn-secondary btn-sm';
         saveActiveBtn.textContent = 'Save current look to active profile';
         saveActiveBtn.disabled = !active;
         saveActiveBtn.addEventListener('click', () => {
@@ -303,7 +303,7 @@ export function createAppearanceSection(ctx: PreferencesContext): SectionControl
 
       const addProfileBtn = document.createElement('button');
       addProfileBtn.type = 'button';
-      addProfileBtn.className = 'modal-btn';
+      addProfileBtn.className = 'btn-secondary btn-sm';
       addProfileBtn.textContent = 'Add profile from current look';
       addProfileBtn.addEventListener('click', () => {
         appState.addAppearanceProfile(currentBackdropFromControls());
