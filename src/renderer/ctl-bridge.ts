@@ -3,6 +3,7 @@ import { closeSessionWithConfirm, needsCloseConfirmation } from './session-close
 import { getStatus } from './session-activity.js';
 import { getTerminalInstance } from './components/terminal-pane.js';
 import { resolveCliProvider } from './state/specialized-sessions.js';
+import { addTag, addTask, moveTask, updateTask } from './board-state.js';
 import { getProviderCapabilities } from './provider-availability.js';
 import { handleCtlCommand, type CtlHandlerDeps } from './ctl-handler.js';
 import { ctlError, type CtlResult } from '../shared/ctl-protocol.js';
@@ -22,6 +23,10 @@ const deps: CtlHandlerDeps = {
   isKnownProvider: (id) => getProviderCapabilities(id as ProviderId) !== null,
   effectiveProvider: (requested) => resolveCliProvider(appState.preferences, requested as ProviderId | undefined),
   profileProvider: (profileId) => appState.profiles.find((p) => p.id === profileId)?.providerId,
+  addTask: (projectId, partial) => addTask(partial, projectId),
+  addTag: (projectId, name) => { addTag(name, undefined, projectId); },
+  updateTask: (projectId, taskId, updates) => updateTask(taskId, updates, projectId),
+  moveTask: (projectId, taskId, columnId, order) => moveTask(taskId, columnId, order, projectId),
 };
 
 export function initCtlBridge(): void {
