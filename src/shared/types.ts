@@ -282,6 +282,8 @@ export interface BoardTask {
   profileId?: string;
   planMode?: boolean;
   tags?: string[];
+  /** Ids of cards that must be done before this one can start. */
+  blockedBy?: string[];
   createdAt: number;
   updatedAt: number;
 }

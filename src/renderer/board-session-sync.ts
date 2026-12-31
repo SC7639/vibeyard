@@ -1,20 +1,23 @@
 import { appState } from './state.js';
 import { onChange as onStatusChange } from './session-activity.js';
-import { getTaskBySessionId, moveTask, updateTask, getColumnByBehavior } from './board-state.js';
+import { getBoard, getTaskBySessionId, moveTask, updateTask, getColumnByBehavior } from './board-state.js';
 import type { BoardTask } from '../shared/types.js';
 
-function moveTaskToDone(task: BoardTask): void {
+// A finished session only means the work is ready to look at. Boards with a
+// "Review" column get that step; the rest keep going straight to Done.
+function moveFinishedTask(task: BoardTask): void {
   const doneCol = getColumnByBehavior('terminal');
-  if (doneCol && task.columnId !== doneCol.id) {
-    moveTask(task.id, doneCol.id, 0);
-  }
+  if (!doneCol || task.columnId === doneCol.id) return;
+  const reviewCol = getBoard()?.columns.find(c => c.behavior === 'none' && c.title.trim().toLowerCase() === 'review');
+  const target = reviewCol ?? doneCol;
+  if (task.columnId !== target.id) moveTask(task.id, target.id, 0);
 }
 
 export function initBoardSessionSync(): void {
   onStatusChange((sessionId, status) => {
     if (status !== 'completed') return;
     const task = getTaskBySessionId(sessionId);
-    if (task) moveTaskToDone(task);
+    if (task) moveFinishedTask(task);
   });
 
   appState.on('session-removed', (data) => {
@@ -22,7 +25,7 @@ export function initBoardSessionSync(): void {
     const task = getTaskBySessionId(sessionId);
     if (!task) return;
 
-    moveTaskToDone(task);
+    moveFinishedTask(task);
     updateTask(task.id, { sessionId: undefined });
   });
 

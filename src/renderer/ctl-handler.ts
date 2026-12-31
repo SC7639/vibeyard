@@ -1,8 +1,8 @@
 // Executes external-control commands against live renderer state. Pure over
 // injected deps so it can be tested without the DOM; ctl-bridge.ts wires the
 // real appState / session-close / terminal-pane functions.
-import type { ProjectRecord, SessionRecord, ProviderId } from '../shared/types.js';
-import { ctlError, type CtlCommand, type CtlResult, type CtlListEntry, type CtlSessionStatus } from '../shared/ctl-protocol.js';
+import type { BoardColumn, BoardData, BoardTask, ProjectRecord, SessionRecord, ProviderId } from '../shared/types.js';
+import { ctlError, type CtlCommand, type CtlResult, type CtlListEntry, type CtlSessionStatus, type CtlTaskEntry } from '../shared/ctl-protocol.js';
 import type { ExternalSessionOpts } from './state.js';
 import { isCliSession } from './session-utils.js';
 
@@ -19,6 +19,11 @@ export interface CtlHandlerDeps {
   effectiveProvider(requested?: string): string;
   /** The provider a profile belongs to, or undefined when no such profile exists. */
   profileProvider(profileId: string): string | undefined;
+  addTask(projectId: string, partial: Partial<BoardTask>): BoardTask | undefined;
+  /** Adds a tag to the project's palette when it is new. */
+  addTag(projectId: string, name: string): void;
+  updateTask(projectId: string, taskId: string, updates: Partial<BoardTask>): void;
+  moveTask(projectId: string, taskId: string, columnId: string, order: number): void;
 }
 
 const RENAMEABLE = (s: SessionRecord) => s.type !== 'kanban' && s.type !== 'project-tab';
@@ -52,8 +57,102 @@ function owns(callerId: string, session: SessionRecord): boolean {
   return session.id === callerId || session.createdBy === callerId;
 }
 
+type TaskCommand = Extract<CtlCommand, { action: `task-${string}` }>;
+
+/** By id, or by title ignoring case, since titles are what people and agents see. */
+function findColumn(board: BoardData, ref: string): BoardColumn | undefined {
+  const want = ref.trim().toLowerCase();
+  return board.columns.find((c) => c.id === ref) ?? board.columns.find((c) => c.title.trim().toLowerCase() === want);
+}
+
+function listTasks(board: BoardData): CtlTaskEntry[] {
+  const columns = new Map(board.columns.map((c) => [c.id, c]));
+  const isOpen = (id: string) => {
+    const t = board.tasks.find((x) => x.id === id);
+    return t !== undefined && columns.get(t.columnId)?.behavior !== 'terminal';
+  };
+  return [...board.tasks]
+    .sort((a, b) => (columns.get(a.columnId)?.order ?? 0) - (columns.get(b.columnId)?.order ?? 0) || a.order - b.order)
+    .map((t) => ({
+      taskId: t.id,
+      title: t.title,
+      column: columns.get(t.columnId)?.title ?? '',
+      tags: t.tags ?? [],
+      notes: t.notes ?? null,
+      blockedBy: t.blockedBy ?? [],
+      blocked: (t.blockedBy ?? []).some(isOpen),
+      sessionId: t.sessionId ?? null,
+    }));
+}
+
+/** Same form the board UI stores, so filters and tag removal match. */
+function normalizeTags(tags: string[]): string[] {
+  return [...new Set(tags.map((t) => t.trim().toLowerCase()))];
+}
+
+function handleTaskCommand(deps: CtlHandlerDeps, callerId: string, command: TaskCommand): CtlResult {
+  const project = command.project !== undefined ? findProject(deps, command.project) : findSession(deps, callerId)?.project;
+  if (!project) return ctlError('unknown_project', command.project !== undefined ? `no project '${command.project}'` : 'caller tab no longer exists; pass --project');
+  const board = project.board;
+  if (!board) return ctlError('unsupported', `project '${project.id}' has no board`);
+
+  if (command.action === 'task-list') {
+    const columns = [...board.columns].sort((a, b) => a.order - b.order).map((c) => c.title);
+    return { ok: true, result: { projectId: project.id, columns, tasks: listTasks(board) } };
+  }
+
+  const taskId = command.action === 'task-add' ? undefined : command.taskId;
+  const task = board.tasks.find((t) => t.id === taskId);
+  if (taskId !== undefined && !task) return ctlError('unknown_task', `no card '${taskId}' in project '${project.id}'`);
+
+  if (command.action !== 'task-move') {
+    for (const id of command.blockedBy ?? []) {
+      if (id === taskId) return ctlError('invalid_request', 'a card cannot block itself');
+      if (!board.tasks.some((t) => t.id === id)) return ctlError('unknown_task', `no card '${id}' in project '${project.id}'`);
+    }
+  }
+
+  let column: BoardColumn | undefined;
+  if (command.action !== 'task-update' && command.column !== undefined) {
+    column = findColumn(board, command.column);
+    if (!column) return ctlError('unknown_column', `no column '${command.column}'; columns are: ${board.columns.map((c) => c.title).join(', ')}`);
+  }
+
+  const tags = command.action !== 'task-move' && command.tags ? normalizeTags(command.tags) : undefined;
+  for (const tag of tags ?? []) deps.addTag(project.id, tag);
+
+  const titleOf = (columnId: string) => board.columns.find((c) => c.id === columnId)?.title ?? '';
+  switch (command.action) {
+    case 'task-add': {
+      const { action: _action, project: _project, column: _column, ...fields } = command;
+      const added = deps.addTask(project.id, { ...fields, ...(tags ? { tags } : {}), ...(column ? { columnId: column.id } : {}) });
+      if (!added) return ctlError('unsupported', `project '${project.id}' has no column to add a card to`);
+      return { ok: true, result: { taskId: added.id, projectId: project.id, column: titleOf(added.columnId) } };
+    }
+    case 'task-update': {
+      const { action: _action, project: _project, taskId: id, ...updates } = command;
+      deps.updateTask(project.id, id, { ...updates, ...(tags ? { tags } : {}) });
+      return { ok: true, result: { taskId: id, projectId: project.id } };
+    }
+    case 'task-move': {
+      const target = column!;
+      if (task!.columnId !== target.id) {
+        // Orders can have gaps, so "the end" is after the highest one, not the card count.
+        const last = board.tasks.reduce((max, t) => (t.columnId === target.id ? Math.max(max, t.order) : max), -1);
+        deps.moveTask(project.id, command.taskId, target.id, last + 1);
+      }
+      return { ok: true, result: { taskId: command.taskId, projectId: project.id, column: target.title } };
+    }
+  }
+}
+
 export function handleCtlCommand(deps: CtlHandlerDeps, callerId: string, command: CtlCommand): CtlResult {
   switch (command.action) {
+    case 'task-list':
+    case 'task-add':
+    case 'task-update':
+    case 'task-move':
+      return handleTaskCommand(deps, callerId, command);
     case 'new-session': {
       const project = command.project !== undefined
         ? findProject(deps, command.project)

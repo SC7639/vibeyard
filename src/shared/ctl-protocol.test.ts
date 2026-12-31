@@ -53,3 +53,26 @@ describe('ctlError', () => {
     expect(ctlError('not_owner', 'nope')).toEqual({ ok: false, error: { code: 'not_owner', message: 'nope' } });
   });
 });
+
+describe('board task commands', () => {
+  it('accepts task-list, task-add, task-update and task-move', () => {
+    expect(parseCtlRequest(req({ action: 'task-list', project: '/p' }))).toMatchObject({ ok: true, command: { action: 'task-list', project: '/p' } });
+    expect(parseCtlRequest(req({ action: 'task-add', title: 'T', prompt: 'do', notes: 'n', column: 'Ready', tags: ['a'], blockedBy: ['t1'] })))
+      .toEqual({ ok: true, token: 'tok', command: { action: 'task-add', title: 'T', prompt: 'do', notes: 'n', column: 'Ready', tags: ['a'], blockedBy: ['t1'] } });
+    expect(parseCtlRequest(req({ action: 'task-update', taskId: 't1', tags: [] }))).toEqual({ ok: true, token: 'tok', command: { action: 'task-update', taskId: 't1', tags: [] } });
+    expect(parseCtlRequest(req({ action: 'task-move', taskId: 't1', column: 'Done' }))).toMatchObject({ ok: true, command: { action: 'task-move', taskId: 't1', column: 'Done' } });
+  });
+
+  it.each([
+    ['a task with no title', { action: 'task-add' }],
+    ['a blank title', { action: 'task-add', title: '  ' }],
+    ['tags that are not a list', { action: 'task-add', title: 'T', tags: 'a' }],
+    ['a tag that is not a string', { action: 'task-add', title: 'T', tags: [1] }],
+    ['a blank tag', { action: 'task-add', title: 'T', tags: [' '] }],
+    ['too many tags', { action: 'task-add', title: 'T', tags: Array(51).fill('a') }],
+    ['an update that changes nothing', { action: 'task-update', taskId: 't1' }],
+    ['a move with no column', { action: 'task-move', taskId: 't1' }],
+  ])('rejects %s', (_name, command) => {
+    expect(parseCtlRequest(req(command))).toMatchObject({ ok: false, error: { code: 'invalid_request' } });
+  });
+});

@@ -389,3 +389,33 @@ describe('board-state', () => {
   });
 
 });
+
+describe('acting on a project that is not active', () => {
+  it('adds, updates and moves cards there and leaves the active board alone', () => {
+    const first = appState.activeProject!;
+    const other = appState.addProject('Other', '/other');
+    appState.setActiveProject(first.id);
+    const done = other.board!.columns.find((c) => c.behavior === 'terminal')!;
+
+    const task = addTask({ title: 'Elsewhere', blockedBy: ['t0'] }, other.id)!;
+    updateTask(task.id, { notes: 'n' }, other.id);
+    moveTask(task.id, done.id, 0, other.id);
+
+    expect(getBoard()!.tasks).toEqual([]);
+    expect(other.board!.tasks).toMatchObject([{ title: 'Elsewhere', notes: 'n', blockedBy: ['t0'], columnId: done.id }]);
+  });
+
+  it('registers a tag in that project only', () => {
+    const first = appState.activeProject!;
+    const other = appState.addProject('Other', '/other');
+    appState.setActiveProject(first.id);
+    addTag('Backend', undefined, other.id);
+    expect(other.board!.tags?.map((t) => t.name)).toEqual(['backend']);
+    expect(getBoard()!.tags ?? []).toEqual([]);
+  });
+
+  it('does nothing for a project that does not exist', () => {
+    expect(addTask({ title: 'T' }, 'nope')).toBeUndefined();
+    expect(getBoard()!.tasks).toEqual([]);
+  });
+});

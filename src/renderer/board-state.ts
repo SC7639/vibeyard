@@ -1,12 +1,14 @@
 import { appState } from './state.js';
 import type { BoardTask, BoardColumn, BoardData, ColumnBehavior, TagDefinition } from '../shared/types.js';
 
-export function getBoard(): BoardData | undefined {
-  return appState.activeProject?.board;
+/** The board of the given project, or of the active one when no id is passed. */
+export function getBoard(projectId?: string): BoardData | undefined {
+  if (projectId === undefined) return appState.activeProject?.board;
+  return appState.projects.find(p => p.id === projectId)?.board;
 }
 
-export function getColumnByBehavior(behavior: ColumnBehavior): BoardColumn | undefined {
-  const board = getBoard();
+export function getColumnByBehavior(behavior: ColumnBehavior, projectId?: string): BoardColumn | undefined {
+  const board = getBoard(projectId);
   if (!board) return undefined;
   return board.columns.find(c => c.behavior === behavior);
 }
@@ -31,11 +33,11 @@ export function getTaskByCliSessionId(cliSessionId: string): BoardTask | undefin
   return board.tasks.find(t => t.cliSessionId === cliSessionId);
 }
 
-export function addTask(partial: Partial<BoardTask>): BoardTask | undefined {
-  const board = getBoard();
+export function addTask(partial: Partial<BoardTask>, projectId?: string): BoardTask | undefined {
+  const board = getBoard(projectId);
   if (!board) return undefined;
 
-  const columnId = partial.columnId ?? getColumnByBehavior('inbox')?.id ?? board.columns[0]?.id;
+  const columnId = partial.columnId ?? getColumnByBehavior('inbox', projectId)?.id ?? board.columns[0]?.id;
   if (!columnId) return undefined;
 
   const tasksInColumn = board.tasks.filter(t => t.columnId === columnId);
@@ -53,6 +55,7 @@ export function addTask(partial: Partial<BoardTask>): BoardTask | undefined {
     updatedAt: now,
     ...(partial.notes ? { notes: partial.notes } : {}),
     ...(partial.tags && partial.tags.length > 0 ? { tags: partial.tags } : {}),
+    ...(partial.blockedBy && partial.blockedBy.length > 0 ? { blockedBy: partial.blockedBy } : {}),
     ...(partial.providerId ? { providerId: partial.providerId } : {}),
     ...(partial.profileId ? { profileId: partial.profileId } : {}),
     ...(partial.planMode !== undefined ? { planMode: partial.planMode } : {}),
@@ -63,8 +66,8 @@ export function addTask(partial: Partial<BoardTask>): BoardTask | undefined {
   return task;
 }
 
-export function updateTask(taskId: string, updates: Partial<BoardTask>): void {
-  const board = getBoard();
+export function updateTask(taskId: string, updates: Partial<BoardTask>, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
   const task = board.tasks.find(t => t.id === taskId);
   if (!task) return;
@@ -93,8 +96,8 @@ export function deleteTask(taskId: string): void {
   appState.notifyBoardChanged();
 }
 
-export function moveTask(taskId: string, toColumnId: string, toOrder: number): void {
-  const board = getBoard();
+export function moveTask(taskId: string, toColumnId: string, toOrder: number, projectId?: string): void {
+  const board = getBoard(projectId);
   if (!board) return;
   const task = board.tasks.find(t => t.id === taskId);
   if (!task) return;
@@ -204,8 +207,8 @@ export function reorderColumns(columnIds: string[]): void {
 
 export const TAG_COLORS = ['blue', 'green', 'amber', 'red', 'purple', 'cyan', 'pink', 'gray'];
 
-export function addTag(name: string, color?: string): TagDefinition | undefined {
-  const board = getBoard();
+export function addTag(name: string, color?: string, projectId?: string): TagDefinition | undefined {
+  const board = getBoard(projectId);
   if (!board) return undefined;
   if (!board.tags) board.tags = [];
 

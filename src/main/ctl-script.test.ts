@@ -81,6 +81,26 @@ describe.skipIf(!hasPython())('vibeyard-ctl client', () => {
     expect(JSON.parse(r.stdout).error.code).toBe('disabled');
   });
 
+  it.each([
+    [['task-list', '--project', '/p'], { action: 'task-list', project: '/p' }],
+    [['task-add', '--title', 'T', '--notes', 'n', '--column', 'Ready', '--tag', 'a', '--tag', 'b', '--blocked-by', 't1'],
+      { action: 'task-add', title: 'T', notes: 'n', column: 'Ready', tags: ['a', 'b'], blockedBy: ['t1'] }],
+    [['task-update', 't1', '--title', 'New', '--clear-tags', '--clear-blocked-by'], { action: 'task-update', taskId: 't1', title: 'New', tags: [], blockedBy: [] }],
+    [['task-move', 't1', 'Done'], { action: 'task-move', taskId: 't1', column: 'Done' }],
+  ])('sends %j as a board command', async (args, command) => {
+    fs.writeFileSync(path.join(dir, '.enabled'), '1');
+    const stop = startResponder();
+    try {
+      const child = spawn(pythonBin, [pyFile, ...args], { env: { ...process.env, VIBEYARD_CTL_TIMEOUT: '5', ...ctlEnv() } });
+      let stdout = '';
+      child.stdout.on('data', (d) => { stdout += d; });
+      await new Promise((resolve) => child.on('close', resolve));
+      expect(JSON.parse(stdout).result.command).toEqual(command);
+    } finally {
+      stop();
+    }
+  });
+
   it('sends requests to the folder named by VIBEYARD_CTL_DIR only', () => {
     const other = path.join(root, 'commands', '4244-0a0b0c0d');
     fs.mkdirSync(other, { mode: 0o700 });

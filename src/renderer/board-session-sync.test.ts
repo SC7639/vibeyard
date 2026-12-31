@@ -116,3 +116,25 @@ describe('board-session-sync', () => {
 });
 
 
+
+describe('boards with a Review column', () => {
+  beforeEach(() => {
+    appState.activeProject!.board!.columns.push({ id: 'col-review', title: 'review ', order: 4, behavior: 'none' });
+  });
+
+  it('sends a finished card to Review instead of Done', () => {
+    const task = addTask({ title: 'T', columnId: 'col-running' })!;
+    updateTask(task.id, { sessionId: 'sess-1' });
+    initSession('sess-1');
+    setHookStatus('sess-1', 'completed');
+    expect(getBoard()!.tasks[0].columnId).toBe('col-review');
+  });
+
+  it('leaves a card that is already Done where it is', () => {
+    const task = addTask({ title: 'T', columnId: 'col-done' })!;
+    updateTask(task.id, { sessionId: 'sess-1' });
+    initSession('sess-1');
+    setHookStatus('sess-1', 'completed');
+    expect(getBoard()!.tasks[0].columnId).toBe('col-done');
+  });
+});

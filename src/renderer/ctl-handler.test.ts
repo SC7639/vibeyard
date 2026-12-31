@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { handleCtlCommand, toCtlStatus, type CtlHandlerDeps } from './ctl-handler';
-import type { ProjectRecord, SessionRecord } from '../shared/types';
+import type { BoardTask, ProjectRecord, SessionRecord } from '../shared/types';
 
 function session(id: string, extra: Partial<SessionRecord> = {}): SessionRecord {
   return { id, name: id, cliSessionId: null, createdAt: '2026-10-07T00:00:00Z', ...extra } as SessionRecord;
@@ -36,6 +36,18 @@ beforeEach(() => {
     isKnownProvider: (id) => ['claude', 'codex', 'copilot', 'gemini'].includes(id),
     effectiveProvider: (requested) => requested ?? 'claude',
     profileProvider: (id) => ({ work: 'claude', cx: 'codex' } as Record<string, string>)[id],
+    addTask: vi.fn((projectId, partial) => {
+      const task = { id: 'new-task', title: '', prompt: '', order: 0, createdAt: 1, updatedAt: 1, columnId: 'backlog', ...partial } as BoardTask;
+      projects.find((p) => p.id === projectId)!.board!.tasks.push(task);
+      return task;
+    }),
+    addTag: vi.fn(),
+    updateTask: vi.fn((projectId, taskId, updates) => {
+      Object.assign(projects.find((p) => p.id === projectId)!.board!.tasks.find((t) => t.id === taskId)!, updates);
+    }),
+    moveTask: vi.fn((projectId, taskId, columnId) => {
+      projects.find((p) => p.id === projectId)!.board!.tasks.find((t) => t.id === taskId)!.columnId = columnId;
+    }),
   };
 });
 
@@ -184,5 +196,85 @@ describe('toCtlStatus', () => {
     ['idle', { spawned: false, exited: false }, 'not_started'],
   ])('%s + %o → %s', (h, t, expected) => {
     expect(toCtlStatus(h, t as any)).toBe(expected);
+  });
+});
+
+describe('board tasks', () => {
+  const task = (id: string, columnId: string, order: number, extra: Partial<BoardTask> = {}): BoardTask =>
+    ({ id, title: id.toUpperCase(), prompt: '', columnId, order, createdAt: 1, updatedAt: 1, ...extra });
+
+  beforeEach(() => {
+    const columns = [
+      { id: 'backlog', title: 'Backlog', order: 0, behavior: 'inbox' as const },
+      { id: 'review', title: 'Review', order: 1, behavior: 'none' as const },
+      { id: 'done', title: 'Done', order: 2, behavior: 'terminal' as const },
+    ];
+    projects[0].board = { columns, tasks: [task('t2', 'review', 0, { blockedBy: ['t1'], tags: ['mvp0'] }), task('t3', 'backlog', 1), task('t1', 'backlog', 0)] };
+    projects[1].board = { columns: columns.map((c) => ({ ...c })), tasks: [task('x1', 'done', 0)] };
+  });
+
+  it("lists the caller's board in column then card order, with what blocks each card", () => {
+    const r = handleCtlCommand(deps, 'tl', { action: 'task-list' }) as any;
+    expect(r.result.projectId).toBe('p1');
+    expect(r.result.columns).toEqual(['Backlog', 'Review', 'Done']);
+    expect(r.result.tasks.map((t: any) => t.taskId)).toEqual(['t1', 't3', 't2']);
+    expect(r.result.tasks[2]).toMatchObject({ taskId: 't2', title: 'T2', column: 'Review', tags: ['mvp0'], blockedBy: ['t1'], blocked: true });
+  });
+
+  it('stops counting a blocker once it is done or deleted', () => {
+    projects[0].board!.tasks.find((t) => t.id === 't1')!.columnId = 'done';
+    const blocked = () => (handleCtlCommand(deps, 'tl', { action: 'task-list' }) as any).result.tasks.find((t: any) => t.taskId === 't2').blocked;
+    expect(blocked()).toBe(false);
+    projects[0].board!.tasks = projects[0].board!.tasks.filter((t) => t.id !== 't1');
+    expect(blocked()).toBe(false);
+  });
+
+  it('adds a card to the named column of the named project, not the active one', () => {
+    const r = handleCtlCommand(deps, 'tl', { action: 'task-add', project: '/repo/two', title: 'New', column: 'review', tags: ['a'] });
+    expect(r).toMatchObject({ ok: true, result: { taskId: 'new-task', projectId: 'p2', column: 'Review' } });
+    expect(deps.addTask).toHaveBeenCalledWith('p2', { title: 'New', columnId: 'review', tags: ['a'] });
+  });
+
+  it('updates only the fields that were passed', () => {
+    expect(handleCtlCommand(deps, 'tl', { action: 'task-update', taskId: 't3', notes: 'why' })).toMatchObject({ ok: true });
+    expect(deps.updateTask).toHaveBeenCalledWith('p1', 't3', { notes: 'why' });
+  });
+
+  it('moves a card to the end of the target column', () => {
+    expect(handleCtlCommand(deps, 'tl', { action: 'task-move', taskId: 't3', column: 'Review' })).toMatchObject({ ok: true, result: { taskId: 't3', column: 'Review' } });
+    expect(deps.moveTask).toHaveBeenCalledWith('p1', 't3', 'review', 1);
+  });
+
+  it('goes after the last card even when the column has gaps in its order', () => {
+    projects[0].board!.tasks.push(task('t9', 'review', 5));
+    handleCtlCommand(deps, 'tl', { action: 'task-move', taskId: 't3', column: 'Review' });
+    expect(deps.moveTask).toHaveBeenCalledWith('p1', 't3', 'review', 6);
+  });
+
+  it('stores tags the way the board does: trimmed, lowercase, once each, and in the palette', () => {
+    handleCtlCommand(deps, 'tl', { action: 'task-add', project: 'p2', title: 'New', tags: [' Backend', 'backend', 'UI'] });
+    expect(deps.addTask).toHaveBeenCalledWith('p2', { title: 'New', tags: ['backend', 'ui'] });
+    handleCtlCommand(deps, 'tl', { action: 'task-update', taskId: 't3', tags: ['API'] });
+    expect(deps.updateTask).toHaveBeenCalledWith('p1', 't3', { tags: ['api'] });
+    expect(vi.mocked(deps.addTag).mock.calls).toEqual([['p2', 'backend'], ['p2', 'ui'], ['p1', 'api']]);
+  });
+
+  it('leaves a card where it is when it is already in that column', () => {
+    expect(handleCtlCommand(deps, 'tl', { action: 'task-move', taskId: 't1', column: 'Backlog' })).toMatchObject({ ok: true, result: { column: 'Backlog' } });
+    expect(deps.moveTask).not.toHaveBeenCalled();
+  });
+
+  it('names what is wrong and changes nothing', () => {
+    const code = (c: any) => (handleCtlCommand(deps, 'tl', c) as any).error?.code;
+    expect(code({ action: 'task-list', project: '/nope' })).toBe('unknown_project');
+    expect(code({ action: 'task-add', title: 'T', column: 'Nope' })).toBe('unknown_column');
+    expect(code({ action: 'task-add', title: 'T', blockedBy: ['nope'] })).toBe('unknown_task');
+    expect(code({ action: 'task-update', taskId: 'nope', title: 'T' })).toBe('unknown_task');
+    expect(code({ action: 'task-update', taskId: 'x1', title: 'T' })).toBe('unknown_task');
+    expect(code({ action: 'task-update', taskId: 't1', blockedBy: ['t1'] })).toBe('invalid_request');
+    expect(code({ action: 'task-move', taskId: 't1', column: 'Nope' })).toBe('unknown_column');
+    expect(deps.addTask).not.toHaveBeenCalled();
+    expect(deps.updateTask).not.toHaveBeenCalled();
+    expect(deps.moveTask).not.toHaveBeenCalled();
   });
 });
